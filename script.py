@@ -22,7 +22,6 @@ WORK_ROOT_NAME = "voxy_work"
 OUTPUT_ROOT_NAME = "voxy_output"
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")  # Gemini daily quota reset timezone
 
-MODEL = "gemini-3.8-flash-tts"
 MAX_CHARS_PER_CHUNK = 10000          # max characters per API request
 MAX_AUDIO_SECONDS = 2 * 60 * 60     # max duration per output audio file (2 hours)
 MP3_BITRATE = "32k"                 # MP3 quality
@@ -30,6 +29,9 @@ MIN_TAIL_SECONDS = 5 * 60           # merge last group with previous if shorter 
 SENTENCE_ENDINGS = ".!?؟…"
 
 DEFAULT_SETTINGS = {
+    # Model and voice can be changed in db.json without editing this script.
+    "model": "gemini-3.8-flash-tts",
+    "voice_name": "Charon",
     # 0 = no token-based limit; keys are only skipped when the API rejects them
     # (e.g. 429) until the daily reset. Set a number to skip keys after that many
     # tokens have been used today.
@@ -41,6 +43,8 @@ DEFAULT_SETTINGS = {
     "max_key_wait_hours": 48,
     # Delay between chunks after a successful request (0 = no delay).
     "delay_between_chunks_seconds": 0,
+    # Minimum seconds between requests using the same API key (0 = disabled).
+    "min_key_interval_seconds": 0,
 }
 
 current_key_index = 0
@@ -159,6 +163,7 @@ def get_key_record(db, key):
     rec.setdefault("rate_limit_count", 0)
     rec.setdefault("invalid", False)
     rec.setdefault("last_used", "")
+    rec.setdefault("last_used_epoch", 0)
 
     now = time.time()
     if rec.get("exhausted"):
@@ -349,12 +354,24 @@ def update_job(job, **fields):
     save_jobs()
 
 
+def get_model_name():
+    value = get_setting("model", DEFAULT_SETTINGS["model"])
+    value = str(value).strip() if value is not None else ""
+    return value or DEFAULT_SETTINGS["model"]
+
+
+def get_voice_name():
+    value = get_setting("voice_name", DEFAULT_SETTINGS["voice_name"])
+    value = str(value).strip() if value is not None else ""
+    return value or DEFAULT_SETTINGS["voice_name"]
+
+
 def get_url():
     key = API_KEYS[current_key_index]
     p1 = "https://"
     p2 = "generativelanguage."
     p3 = "googleapis.com"
-    p4 = f"/v1beta/models/{MODEL}:generateContent?key={key}"
+    p4 = f"/v1beta/models/{get_model_name()}:generateContent?key={key}"
     return p1 + p2 + p3 + p4
 
 
@@ -495,6 +512,33 @@ def advance_key_if_available():
                 state["last_key_fingerprint"] = key_fingerprint(API_KEYS[idx])
                 save_db()
             return
+
+
+def enforce_key_request_interval(key, key_index=None):
+    """Wait only the remaining per-key interval, then mark the key as just used."""
+    try:
+        interval = float(get_setting("min_key_interval_seconds", 0) or 0)
+    except (TypeError, ValueError):
+        interval = 0.0
+    rec = get_key_record(DB, key)
+    try:
+        last_used_epoch = float(rec.get("last_used_epoch", 0) or 0)
+    except (TypeError, ValueError):
+        last_used_epoch = 0.0
+
+    if interval > 0 and last_used_epoch > 0:
+        remaining = interval - (time.time() - last_used_epoch)
+        if remaining > 0:
+            label = key_index if key_index is not None else current_key_index
+            print(
+                f"   Waiting {remaining:.1f}s before reusing API key "
+                f"#{label + 1} (minimum interval {interval:g}s)..."
+            )
+            time.sleep(remaining)
+
+    rec["last_used_epoch"] = time.time()
+    rec["last_used"] = now_str()
+    save_db()
 
 
 def split_into_sentences(text):
@@ -806,7 +850,7 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
             "speechConfig": {
                 "voiceConfig": {
                     "prebuiltVoiceConfig": {
-                        "voiceName": "Charon"
+                        "voiceName": get_voice_name()
                     }
                 }
             }
@@ -826,6 +870,7 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
             continue
 
         print(f"   Converting chunk {c_idx}/{total_chunks} (key #{current_key_index + 1})...")
+        enforce_key_request_interval(key, current_key_index)
         try:
             response = requests.post(get_url(), json=payload, timeout=300)
         except requests.exceptions.RequestException as e:
@@ -1577,6 +1622,61 @@ def find_resumable_jobs():
     return [job for _, job in resumable]
 
 
+def summarize_jobs_status():
+    completed = 0
+    total = 0
+    for job in (JOBS.get("jobs") or {}).values():
+        if not isinstance(job, dict):
+            continue
+        total += 1
+        if job.get("status") == "completed":
+            completed += 1
+    return completed, total - completed, total
+
+
+def summarize_key_status():
+    available = 0
+    exhausted = 0
+    invalid = 0
+    other = 0
+    for key in API_KEYS:
+        rec = get_key_record(DB, key)
+        if rec.get("invalid"):
+            invalid += 1
+        elif is_key_available(key):
+            available += 1
+        elif rec.get("exhausted"):
+            exhausted += 1
+        else:
+            # Cooling down, token-limit reached, or otherwise temporarily unavailable.
+            other += 1
+    return {
+        "available": available,
+        "exhausted": exhausted,
+        "invalid": invalid,
+        "other": other,
+    }
+
+
+def print_final_summary(txt_completed=0, txt_skipped=0, txt_incomplete=0):
+    jobs_completed, jobs_incomplete, jobs_total = summarize_jobs_status()
+    keys = summarize_key_status()
+    print("\nSummary:")
+    print(
+        f"  Zip jobs: {jobs_completed} completed, {jobs_incomplete} remaining/incomplete "
+        f"(total {jobs_total})"
+    )
+    print(
+        f"  Txt files: {txt_completed} completed, {txt_incomplete} remaining/incomplete, "
+        f"{txt_skipped} skipped/empty"
+    )
+    print(
+        f"  API keys: {keys['available']} active/available, {keys['exhausted']} exhausted today, "
+        f"{keys['invalid']} invalid/disabled, {keys['other']} cooling down/other "
+        f"(total {len(API_KEYS)})"
+    )
+
+
 def main():
     global current_key_index, stop_everything, API_KEYS, DB, JOBS
     current_key_index = 0
@@ -1615,11 +1715,13 @@ def main():
     input_files = select_input_files()
     if input_files is None:
         print("Error: file not found or unsupported type (use .txt or .zip).")
+        print_final_summary()
         return
 
     pending_jobs = find_resumable_jobs()
     if not input_files and not pending_jobs:
         print("Error: no txt or zip files found in this folder and no pending jobs to resume.")
+        print_final_summary()
         return
 
     total_files = len(pending_jobs) + len(input_files)
@@ -1628,6 +1730,14 @@ def main():
         f"API keys: {len(API_KEYS)} | Starting key: #{current_key_index + 1}"
     )
     print("=" * 50)
+
+    selected_txt_total = sum(
+        1 for f in input_files if not f.lower().endswith(".zip")
+    )
+    txt_completed = 0
+    txt_skipped = 0
+    txt_incomplete = 0
+    txt_processed = 0
 
     progress_index = 0
     for job in pending_jobs:
@@ -1643,8 +1753,17 @@ def main():
         if input_file.lower().endswith(".zip"):
             process_zip_file(input_file, progress_index, total_files)
         else:
-            process_txt_file(input_file, progress_index, total_files)
+            result = process_txt_file(input_file, progress_index, total_files)
+            txt_processed += 1
+            if result == "completed":
+                txt_completed += 1
+            elif result == "empty":
+                txt_skipped += 1
+            else:
+                txt_incomplete += 1
 
+    txt_incomplete += max(0, selected_txt_total - txt_processed)
+    print_final_summary(txt_completed, txt_skipped, txt_incomplete)
     print("\nDone.")
 
 

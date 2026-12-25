@@ -15,3 +15,5 @@ python3 script.py
 Enter a `.txt` or `.zip` file name, or press Enter to process all files in the folder.
 
 Zip results are saved in `voxy_output/`.
+
+Model, voice, and key settings can be changed in `db.json`.
