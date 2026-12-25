@@ -8,6 +8,9 @@ import base64
 import hashlib
 import subprocess
 import zipfile
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo
 import requests
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -17,6 +20,7 @@ JOBS_FILE = os.path.join(BASE_DIR, "jobs.json")
 
 WORK_ROOT_NAME = "voxy_work"
 OUTPUT_ROOT_NAME = "voxy_output"
+PACIFIC_TZ = ZoneInfo("America/Los_Angeles")  # Gemini daily quota reset timezone
 
 MODEL = "gemini-3.8-flash-tts"
 MAX_CHARS_PER_CHUNK = 10000          # max characters per API request
@@ -33,8 +37,10 @@ DEFAULT_SETTINGS = {
     # When every key is used up, wait and retry automatically so long server
     # runs can finish without manual intervention.
     "auto_wait_for_keys": True,
-    # Minutes to sleep before retrying all keys after they are all exhausted.
-    "key_reset_poll_minutes": 30,
+    # Maximum continuous wait (hours) while all keys are unavailable.
+    "max_key_wait_hours": 48,
+    # Delay between chunks after a successful request (0 = no delay).
+    "delay_between_chunks_seconds": 0,
 }
 
 current_key_index = 0
@@ -44,8 +50,22 @@ DB = {}
 JOBS = {}
 
 
-def today_str():
-    return time.strftime("%Y-%m-%d")
+def pacific_now(now_ts=None):
+    ts = time.time() if now_ts is None else now_ts
+    return datetime.fromtimestamp(ts, PACIFIC_TZ)
+
+
+def today_str(now_ts=None):
+    """Quota day in Gemini's reset timezone (Pacific Time)."""
+    return pacific_now(now_ts).strftime("%Y-%m-%d")
+
+
+def next_pacific_midnight_epoch(now_ts=None):
+    """UTC epoch timestamp of the next midnight in Pacific Time."""
+    now = pacific_now(now_ts)
+    next_day = now.date() + timedelta(days=1)
+    midnight = datetime(next_day.year, next_day.month, next_day.day, tzinfo=PACIFIC_TZ)
+    return midnight.timestamp()
 
 
 def now_str():
@@ -67,6 +87,8 @@ def default_db():
         "settings": dict(DEFAULT_SETTINGS),
         "state": {
             "last_key_fingerprint": "",
+            "wait_started_epoch": 0,
+            "next_key_reset_at": 0,
         },
         "keys": {},
     }
@@ -122,6 +144,9 @@ def get_key_record(db, key):
         rec["requests_today"] = 0
         rec["exhausted"] = False
         rec["exhausted_date"] = ""
+        rec["exhausted_until"] = 0
+        rec["cooldown_until"] = 0
+        rec["rate_limit_count"] = 0
 
     rec.setdefault("used_tokens_today", 0)
     rec.setdefault("total_tokens_used", 0)
@@ -129,14 +154,48 @@ def get_key_record(db, key):
     rec.setdefault("total_requests", 0)
     rec.setdefault("exhausted", False)
     rec.setdefault("exhausted_date", "")
+    rec.setdefault("exhausted_until", 0)
+    rec.setdefault("cooldown_until", 0)
+    rec.setdefault("rate_limit_count", 0)
+    rec.setdefault("invalid", False)
     rec.setdefault("last_used", "")
+
+    now = time.time()
+    if rec.get("exhausted"):
+        try:
+            until = float(rec.get("exhausted_until") or 0)
+        except (TypeError, ValueError):
+            until = 0.0
+        if until <= 0:
+            # Legacy record from the old daily-exhaustion scheme.
+            until = next_pacific_midnight_epoch(now)
+            rec["exhausted_until"] = until
+        if now >= until:
+            rec["exhausted"] = False
+            rec["exhausted_date"] = ""
+            rec["exhausted_until"] = 0
+
+    if rec.get("cooldown_until"):
+        try:
+            cooldown_until = float(rec.get("cooldown_until"))
+        except (TypeError, ValueError):
+            cooldown_until = 0.0
+        if now >= cooldown_until:
+            rec["cooldown_until"] = 0
     return rec
 
 
 def is_key_available(key):
     rec = get_key_record(DB, key)
+    if rec.get("invalid"):
+        return False
     if rec.get("exhausted"):
         return False
+    try:
+        if float(rec.get("cooldown_until") or 0) > time.time():
+            return False
+    except (TypeError, ValueError):
+        pass
     limit = get_setting("token_limit_per_key", 0) or 0
     if limit > 0 and rec.get("used_tokens_today", 0) >= limit:
         return False
@@ -165,11 +224,42 @@ def find_starting_key_index():
 
 
 def mark_key_exhausted(key):
+    """Daily quota is used up; key becomes available again at next Pacific midnight."""
     rec = get_key_record(DB, key)
     rec["exhausted"] = True
     rec["exhausted_date"] = today_str()
+    rec["exhausted_until"] = next_pacific_midnight_epoch()
     rec["last_used"] = now_str()
     save_db()
+
+
+def mark_key_invalid(key):
+    """Key is rejected as invalid/unauthorized; never use it again."""
+    rec = get_key_record(DB, key)
+    rec["invalid"] = True
+    rec["last_used"] = now_str()
+    save_db()
+
+
+def mark_key_cooldown(key, retry_after=None):
+    """Temporary rate limit; cool down this key without burning the whole day."""
+    rec = get_key_record(DB, key)
+    strikes = int(rec.get("rate_limit_count", 0) or 0) + 1
+    seconds = None
+    if retry_after is not None:
+        try:
+            value = float(retry_after)
+            if value > 0:
+                seconds = max(1.0, min(value, 3600.0))
+        except (TypeError, ValueError):
+            seconds = None
+    if seconds is None:
+        seconds = min(60.0 * (2 ** min(strikes - 1, 5)), 1800.0)
+    rec["rate_limit_count"] = strikes
+    rec["cooldown_until"] = time.time() + seconds
+    rec["last_used"] = now_str()
+    save_db()
+    return seconds
 
 
 def record_key_success(key, tokens):
@@ -178,8 +268,14 @@ def record_key_success(key, tokens):
     rec["total_tokens_used"] = rec.get("total_tokens_used", 0) + tokens
     rec["requests_today"] = rec.get("requests_today", 0) + 1
     rec["total_requests"] = rec.get("total_requests", 0) + 1
+    rec["cooldown_until"] = 0
+    rec["rate_limit_count"] = 0
+    rec["invalid"] = False
     rec["last_used"] = now_str()
-    DB.setdefault("state", {})["last_key_fingerprint"] = key_fingerprint(key)
+    state = DB.setdefault("state", {})
+    state["last_key_fingerprint"] = key_fingerprint(key)
+    state["wait_started_epoch"] = 0
+    state["next_key_reset_at"] = 0
     save_db()
 
 
@@ -262,32 +358,99 @@ def get_url():
     return p1 + p2 + p3 + p4
 
 
-def clear_exhausted_keys():
-    """Allow all keys to be retried after a waiting period (daily counters stay)."""
-    changed = False
+def earliest_key_available_epoch():
+    """Earliest timestamp when any valid key may become available; None if all invalid."""
+    now = time.time()
+    next_reset = next_pacific_midnight_epoch(now)
+    earliest = None
+    valid_keys = 0
+    limit = get_setting("token_limit_per_key", 0) or 0
+
     for key in API_KEYS:
         rec = get_key_record(DB, key)
+        if rec.get("invalid"):
+            continue
+        valid_keys += 1
+        blockers = []
         if rec.get("exhausted"):
-            rec["exhausted"] = False
-            rec["exhausted_date"] = ""
-            changed = True
-    if changed:
-        save_db()
+            try:
+                blockers.append(float(rec.get("exhausted_until") or next_reset))
+            except (TypeError, ValueError):
+                blockers.append(next_reset)
+        try:
+            cooldown_until = float(rec.get("cooldown_until") or 0)
+        except (TypeError, ValueError):
+            cooldown_until = 0.0
+        if cooldown_until > now:
+            blockers.append(cooldown_until)
+        if limit > 0 and rec.get("used_tokens_today", 0) >= limit:
+            blockers.append(next_reset)
+        if not blockers:
+            return now
+        key_ready = max(blockers)
+        if earliest is None or key_ready < earliest:
+            earliest = key_ready
+
+    if valid_keys == 0:
+        return None
+    return earliest if earliest is not None else now
 
 
-def wait_for_key_reset():
-    minutes = get_setting("key_reset_poll_minutes", 30)
+def wait_for_available_key():
+    """Sleep until the earliest key reset/cooldown or the max wait deadline."""
     try:
-        minutes = max(0.1, float(minutes))
+        max_hours = float(get_setting("max_key_wait_hours", 48))
     except (TypeError, ValueError):
-        minutes = 30.0
-    seconds = int(minutes * 60)
-    print(
-        f"\nAll API keys are used up for today! Waiting {minutes:g} minute(s) "
-        "before retrying..."
-    )
-    time.sleep(seconds)
-    clear_exhausted_keys()
+        max_hours = 48.0
+    max_seconds = max(0.0, max_hours * 3600.0)
+    state = DB.setdefault("state", {})
+    now = time.time()
+    try:
+        started = float(state.get("wait_started_epoch") or 0)
+    except (TypeError, ValueError):
+        started = 0.0
+    if started <= 0:
+        started = now
+        state["wait_started_epoch"] = started
+        save_db()
+    deadline = started + max_seconds
+    announced = False
+
+    while True:
+        target = earliest_key_available_epoch()
+        if target is None:
+            print("\nAll API keys are invalid or disabled. Fix api_keys.json and run again.")
+            state["wait_started_epoch"] = 0
+            state["next_key_reset_at"] = 0
+            save_db()
+            return False
+        now = time.time()
+        if now >= target:
+            return True
+        if now >= deadline:
+            print(
+                f"\nAll API keys are unavailable. Reached maximum wait time "
+                f"({max_hours:g} hours); saving state and stopping."
+            )
+            state["wait_started_epoch"] = 0
+            state["next_key_reset_at"] = 0
+            save_db()
+            return False
+        state["next_key_reset_at"] = target
+        save_db()
+        if not announced:
+            target_local = pacific_now(target).strftime("%Y-%m-%d %H:%M %Z")
+            print(f"\nAll API keys are unavailable. Waiting until {target_local} ...")
+            announced = True
+        sleep_until = min(target, deadline)
+        remaining = max(0.0, sleep_until - now)
+        if remaining <= 0:
+            continue
+        chunk = min(remaining, 3600.0)
+        time.sleep(chunk)
+        if chunk < remaining:
+            left = max(0.0, min(target, deadline) - time.time())
+            print(f"Still waiting for API keys ({left / 3600.0:.1f}h left)...")
 
 
 def switch_api_key():
@@ -301,7 +464,11 @@ def switch_api_key():
             idx = (current_key_index + offset) % total
             if is_key_available(API_KEYS[idx]):
                 current_key_index = idx
-                DB.setdefault("state", {})["last_key_fingerprint"] = key_fingerprint(API_KEYS[idx])
+                state = DB.setdefault("state", {})
+                state["last_key_fingerprint"] = key_fingerprint(API_KEYS[idx])
+                if state.get("wait_started_epoch") or state.get("next_key_reset_at"):
+                    state["wait_started_epoch"] = 0
+                    state["next_key_reset_at"] = 0
                 save_db()
                 print(f"\nSwitched to API key {idx + 1}/{total}.")
                 return True
@@ -309,7 +476,25 @@ def switch_api_key():
         if not get_setting("auto_wait_for_keys", True):
             print("\nAll API keys are used up for today! Run again tomorrow to resume from where it stopped.")
             return False
-        wait_for_key_reset()
+        if not wait_for_available_key():
+            return False
+
+
+def advance_key_if_available():
+    """Quietly move to the next available key for round-robin usage; never waits."""
+    global current_key_index
+    total = len(API_KEYS)
+    if total <= 1:
+        return
+    for offset in range(1, total + 1):
+        idx = (current_key_index + offset) % total
+        if is_key_available(API_KEYS[idx]):
+            if idx != current_key_index:
+                current_key_index = idx
+                state = DB.setdefault("state", {})
+                state["last_key_fingerprint"] = key_fingerprint(API_KEYS[idx])
+                save_db()
+            return
 
 
 def split_into_sentences(text):
@@ -421,6 +606,21 @@ def get_wav_duration(file_path):
         return wf.getnframes() / float(rate) if rate else 0.0
 
 
+def is_valid_wav_file(file_path):
+    """True when an existing part is a readable WAV with actual audio frames."""
+    try:
+        if os.path.getsize(file_path) <= 100:
+            return False
+        with wave.open(file_path, "rb") as wf:
+            return (
+                wf.getnchannels() > 0
+                and wf.getframerate() > 0
+                and wf.getnframes() > 0
+            )
+    except Exception:
+        return False
+
+
 def group_parts_by_duration(part_files, max_seconds=None, min_tail_seconds=None):
     """Group parts into audio files; each group ends at a part/sentence boundary
     and reaches at least the max duration (may go slightly over 2 hours rather
@@ -525,6 +725,76 @@ def extract_token_usage(data):
     return 0
 
 
+def parse_duration_seconds(value):
+    """Parse values like 22, 22.5, or '22s' into seconds."""
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if text.endswith(("s", "S")):
+            text = text[:-1].strip()
+        try:
+            return float(text)
+        except ValueError:
+            return None
+    return None
+
+
+def analyze_429_response(response):
+    """Return (is_daily_quota, retry_after_seconds) for an HTTP 429 response."""
+    retry_after = None
+    text = getattr(response, "text", "") or ""
+    data = None
+    try:
+        data = response.json()
+    except Exception:
+        data = None
+    blob = text
+    if isinstance(data, (dict, list)):
+        try:
+            blob += " " + json.dumps(data, ensure_ascii=False)
+        except (TypeError, ValueError):
+            pass
+
+    headers = getattr(response, "headers", None)
+    if headers:
+        value = headers.get("Retry-After") or headers.get("retry-after")
+        if value is not None:
+            parsed = parse_duration_seconds(value)
+            if parsed is None:
+                try:
+                    dt = parsedate_to_datetime(str(value))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    parsed = max(0.0, dt.timestamp() - time.time())
+                except Exception:
+                    parsed = None
+            if parsed is not None:
+                retry_after = parsed
+
+    if isinstance(data, dict) and retry_after is None:
+        error = data.get("error")
+        if isinstance(error, dict):
+            for detail in error.get("details", []) or []:
+                if not isinstance(detail, dict):
+                    continue
+                rd = detail.get("retryDelay")
+                if rd is not None:
+                    parsed = parse_duration_seconds(rd)
+                    if parsed is not None:
+                        retry_after = parsed
+                        break
+
+    lower = blob.lower()
+    daily_markers = (
+        "perday", "per day", "per_day", "requestsperday",
+        "tokensperday", "daily",
+    )
+    if any(marker in lower for marker in daily_markers):
+        return True, retry_after
+    return False, retry_after
+
+
 def generate_part(part_filename, chunk_text, c_idx, total_chunks):
     """Generate one audio part via Gemini TTS. Returns True on success."""
     global stop_everything, current_key_index
@@ -545,6 +815,7 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
 
     max_retries = 5
     attempt = 1
+    empty_audio_failures = 0
 
     while attempt <= max_retries:
         key = API_KEYS[current_key_index]
@@ -563,9 +834,30 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
             attempt += 1
             continue
 
-        if response.status_code in (401, 429, 403) or (response.status_code == 400 and "API_KEY" in response.text):
-            print(f"   Key #{current_key_index + 1} quota exhausted or invalid (status {response.status_code}).")
-            mark_key_exhausted(API_KEYS[current_key_index])
+        if response.status_code == 429:
+            is_daily, retry_after = analyze_429_response(response)
+            if is_daily:
+                print(f"   Key #{current_key_index + 1} daily quota exhausted (status 429).")
+                mark_key_exhausted(key)
+            else:
+                seconds = mark_key_cooldown(key, retry_after)
+                print(
+                    f"   Key #{current_key_index + 1} rate-limited (status 429); "
+                    f"cooling down for {seconds:.0f}s."
+                )
+            if switch_api_key():
+                continue
+            stop_everything = True
+            return False
+
+        if response.status_code in (401, 403) or (
+            response.status_code == 400 and "API_KEY" in response.text
+        ):
+            print(
+                f"   Key #{current_key_index + 1} is invalid or unauthorized "
+                f"(status {response.status_code}); disabling it."
+            )
+            mark_key_invalid(key)
             if switch_api_key():
                 continue
             stop_everything = True
@@ -585,35 +877,56 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
 
         try:
             data = response.json()
+        except (ValueError, TypeError):
+            print("   Unexpected response from service, retrying...")
+            attempt += 1
+            continue
+
+        tokens = extract_token_usage(data)
+        try:
             parts = data["candidates"][0]["content"]["parts"]
-        except (ValueError, KeyError, IndexError, TypeError):
+        except (KeyError, IndexError, TypeError):
+            record_key_success(key, tokens)
             print("   Unexpected response from service, retrying...")
             attempt += 1
             continue
 
         saved = False
-        for part in parts:
-            inline = part.get("inlineData") if isinstance(part, dict) else None
-            if not inline or not inline.get("data"):
-                continue
-            raw_audio = base64.b64decode(inline["data"])
-            if raw_audio.startswith(b"RIFF"):
-                with open(part_filename, "wb") as out:
-                    out.write(raw_audio)
-            else:
-                with wave.open(part_filename, "wb") as wf:
-                    wf.setnchannels(1)
-                    wf.setsampwidth(2)
-                    wf.setframerate(24000)
-                    wf.writeframes(raw_audio)
-            saved = True
-            break
+        try:
+            for part in parts:
+                inline = part.get("inlineData") if isinstance(part, dict) else None
+                if not inline or not inline.get("data"):
+                    continue
+                raw_audio = base64.b64decode(inline["data"])
+                if raw_audio.startswith(b"RIFF"):
+                    with open(part_filename, "wb") as out:
+                        out.write(raw_audio)
+                else:
+                    with wave.open(part_filename, "wb") as wf:
+                        wf.setnchannels(1)
+                        wf.setsampwidth(2)
+                        wf.setframerate(24000)
+                        wf.writeframes(raw_audio)
+                saved = True
+                break
+        except Exception as e:
+            print(f"   Failed to save audio: {str(e)[:120]}")
+            saved = False
 
+        # Any valid 200 JSON response consumed tokens, even if it had no audio.
+        record_key_success(key, tokens)
         if saved:
-            record_key_success(API_KEYS[current_key_index], extract_token_usage(data))
+            advance_key_if_available()
             print(f"   Saved chunk {c_idx}/{total_chunks}")
             return True
 
+        empty_audio_failures += 1
+        if empty_audio_failures >= 2:
+            print(
+                "   API returned no usable audio twice; giving up on this chunk "
+                "to avoid wasting tokens."
+            )
+            return False
         print("   Response contained no audio, retrying...")
         attempt += 1
 
@@ -662,14 +975,24 @@ def process_txt_file(txt_file, index, total_files):
 
     part_files = []
     file_completed = True
+    try:
+        chunk_delay = float(get_setting("delay_between_chunks_seconds", 0) or 0)
+    except (TypeError, ValueError):
+        chunk_delay = 0.0
 
     for c_idx, chunk_text in enumerate(chunks, start=1):
         part_filename = os.path.join(temp_dir, f"new_part_{c_idx:03d}.wav")
         part_files.append(part_filename)
 
-        if os.path.exists(part_filename) and os.path.getsize(part_filename) > 100:
-            print(f"   Chunk {c_idx}/{total_chunks} already exists.")
-            continue
+        if os.path.exists(part_filename):
+            if is_valid_wav_file(part_filename):
+                print(f"   Chunk {c_idx}/{total_chunks} already exists.")
+                continue
+            print(f"   Chunk {c_idx}/{total_chunks} has an invalid audio file; regenerating...")
+            try:
+                os.remove(part_filename)
+            except OSError:
+                pass
 
         part_ok = generate_part(part_filename, chunk_text, c_idx, total_chunks)
         if stop_everything:
@@ -680,8 +1003,8 @@ def process_txt_file(txt_file, index, total_files):
             file_completed = False
             break
 
-        if c_idx < total_chunks:
-            time.sleep(5)
+        if c_idx < total_chunks and chunk_delay > 0:
+            time.sleep(chunk_delay)
 
     if stop_everything:
         return "stopped"
@@ -1229,6 +1552,31 @@ def select_input_files():
     return None
 
 
+def find_resumable_jobs():
+    """Incomplete zip jobs whose input archive and working directory still exist."""
+    resumable = []
+    if not isinstance(JOBS, dict):
+        return resumable
+    for job_key, job in (JOBS.get("jobs") or {}).items():
+        if not isinstance(job, dict) or job.get("type") != "zip":
+            continue
+        if job.get("status") == "completed":
+            continue
+        work_dir = job.get("work_dir") or ""
+        input_zip = job.get("input_zip") or ""
+        if not work_dir or not os.path.isdir(work_dir):
+            continue
+        if not input_zip or not os.path.isfile(input_zip):
+            continue
+        try:
+            job_id = int(job.get("id", job_key))
+        except (TypeError, ValueError):
+            job_id = 0
+        resumable.append((job_id, job))
+    resumable.sort(key=lambda item: item[0])
+    return [job for _, job in resumable]
+
+
 def main():
     global current_key_index, stop_everything, API_KEYS, DB, JOBS
     current_key_index = 0
@@ -1250,43 +1598,52 @@ def main():
     save_db()
     JOBS = load_jobs()
 
+    # Do not wait at startup: there may be no pending work, and completed tasks
+    # must let the script exit immediately. Waiting happens only if a chunk needs a key.
     start_index = find_starting_key_index()
-    if start_index is None:
-        if not get_setting("auto_wait_for_keys", True):
-            print("All API keys are used up for today! Run again tomorrow to resume from where it stopped.")
-            return
+    if start_index is not None:
+        current_key_index = start_index
+        state = DB.setdefault("state", {})
+        state["last_key_fingerprint"] = key_fingerprint(API_KEYS[current_key_index])
+        state["wait_started_epoch"] = 0
+        state["next_key_reset_at"] = 0
+        save_db()
+    else:
         current_key_index = len(API_KEYS) - 1
-        if not switch_api_key():
-            print("All API keys are used up for today! Run again tomorrow to resume from where it stopped.")
-            return
-        start_index = current_key_index
-
-    current_key_index = start_index
-    DB.setdefault("state", {})["last_key_fingerprint"] = key_fingerprint(API_KEYS[current_key_index])
-    save_db()
+        print("All API keys are currently unavailable; will wait only if there is work to do.")
 
     input_files = select_input_files()
     if input_files is None:
         print("Error: file not found or unsupported type (use .txt or .zip).")
         return
-    if not input_files:
-        print("Error: no txt or zip files found in this folder.")
+
+    pending_jobs = find_resumable_jobs()
+    if not input_files and not pending_jobs:
+        print("Error: no txt or zip files found in this folder and no pending jobs to resume.")
         return
 
-    total_files = len(input_files)
+    total_files = len(pending_jobs) + len(input_files)
     print(
-        f"Total inputs: {total_files} | API keys: {len(API_KEYS)} | "
-        f"Starting with key #{current_key_index + 1}"
+        f"Total inputs: {len(input_files)} | Pending jobs to resume: {len(pending_jobs)} | "
+        f"API keys: {len(API_KEYS)} | Starting key: #{current_key_index + 1}"
     )
     print("=" * 50)
 
-    for index, input_file in enumerate(input_files, start=1):
+    progress_index = 0
+    for job in pending_jobs:
         if stop_everything:
             break
+        progress_index += 1
+        process_zip_file(job.get("input_zip"), progress_index, total_files)
+
+    for input_file in input_files:
+        if stop_everything:
+            break
+        progress_index += 1
         if input_file.lower().endswith(".zip"):
-            process_zip_file(input_file, index, total_files)
+            process_zip_file(input_file, progress_index, total_files)
         else:
-            process_txt_file(input_file, index, total_files)
+            process_txt_file(input_file, progress_index, total_files)
 
     print("\nDone.")
 
