@@ -1,0 +1,13 @@
+api_keys.json
+db.json
+jobs.json
+output.log
+*.mp3
+*.wav
+*.zip
+*.tmp
+voxy_work/
+voxy_output/
+temp_*/
+__pycache__/
+*.pyc

@@ -1,0 +1,17 @@
+# voxy
+
+Convert `.txt` books to `.mp3` audio using Gemini TTS.
+
+## Setup
+
+1. Install Python 3.10+, `requests`, and `ffmpeg`.
+2. Copy `api_keys.example.json` to `api_keys.json` and add your API keys.
+3. Run:
+
+```bash
+python3 script.py
+```
+
+Enter a `.txt` or `.zip` file name, or press Enter to process all files in the folder.
+
+Zip results are saved in `voxy_output/`.
