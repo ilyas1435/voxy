@@ -19,3 +19,15 @@ Results are saved as zip archives in `voxy_output/` and temporary mp3 files are 
 Model, voice, and key settings can be changed in `db.json`.
 
 Optional Telegram notifications: copy `telegram.example.json` to `telegram.json` and add your `bot_token` and `chat_id`. If missing, notifications are skipped silently.
+
+## Telegram bot
+
+1. Copy `telegram.example.json` to `telegram.json` and set `bot_token` and `chat_id`. Only that chat is accepted.
+2. Install the Telegram library: `pip install python-telegram-bot`
+3. Start the bot from the project folder:
+
+```bash
+python3 bot.py
+```
+
+Send the bot a `.txt` or `.zip` file. It saves the file, replies that processing started, runs `script.py` in the background, then sends back the result from `voxy_output/` (or the error log if processing fails).
