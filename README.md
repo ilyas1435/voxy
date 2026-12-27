@@ -22,7 +22,7 @@ Optional Telegram notifications: copy `telegram.example.json` to `telegram.json`
 
 ## Telegram bot
 
-1. Copy `telegram.example.json` to `telegram.json` and set `bot_token` and `chat_id`. Only that chat is accepted.
+1. Copy `telegram.example.json` to `telegram.json` and set `bot_token` and `chat_id`. Only that chat is accepted. Optionally set `download_base_url` (e.g. `https://example.com/downloads`) to add a download link to the final summary.
 2. Install the Telegram library: `pip install python-telegram-bot`
 3. Start the bot from the project folder:
 

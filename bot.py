@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 try:
@@ -26,6 +27,7 @@ PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
 BOT_TOKEN = ""
 ALLOWED_CHAT_ID = ""
+DOWNLOAD_BASE_URL = ""
 
 WELCOME_TEXT = "👋 أرسل ملف .txt أو .zip وسأحوّله إلى صوت وأحفظ الناتج عندي."
 UNSUPPORTED_TEXT = "⚠️ أرسل ملف .txt أو .zip فقط."
@@ -64,6 +66,19 @@ def load_config(path=None):
     if not chat_id or chat_id.startswith("PUT_"):
         raise ValueError("chat_id is missing in telegram.json")
     return token, chat_id
+
+
+def load_download_base_url(path=None):
+    """Read the optional download_base_url from telegram.json (empty if unset)."""
+    config_path = path or CONFIG_PATH
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    return str(data.get("download_base_url") or "").strip()
 
 
 def sanitize_upload_name(file_name):
@@ -238,8 +253,20 @@ def display_output_path(output_zip, base_dir=None):
     return rel.replace(os.sep, "/")
 
 
-def build_finished_summary(file_name, success, output_zip, elapsed_seconds, log, base_dir=None):
+def build_download_link(download_base_url, output_zip):
+    """Join the configured base URL and the URL-encoded output zip filename."""
+    base_url = str(download_base_url or "").strip().rstrip("/")
+    if not base_url or not output_zip:
+        return ""
+    file_name = os.path.basename(output_zip)
+    return f"{base_url}/{quote(file_name, safe='')}"
+
+
+def build_finished_summary(file_name, success, output_zip, elapsed_seconds, log, base_dir=None,
+                           download_base_url=None):
     base = base_dir or BASE_DIR
+    if download_base_url is None:
+        download_base_url = DOWNLOAD_BASE_URL or load_download_base_url()
     if success:
         lines = [f"✅ اكتملت المعالجة: {file_name}"]
         try:
@@ -249,6 +276,9 @@ def build_finished_summary(file_name, success, output_zip, elapsed_seconds, log,
         lines.append(
             f"📁 الناتج: {display_output_path(output_zip, base)} ({format_file_size(size)})"
         )
+        link = build_download_link(download_base_url, output_zip)
+        if link:
+            lines.append(f"🔗 التحميل: {link}")
     else:
         lines = [f"❌ فشلت المعالجة: {file_name}", "📁 الناتج: غير متاح"]
     lines.append(f"⏱️ الوقت: {format_elapsed_time(elapsed_seconds)}")
@@ -393,7 +423,7 @@ async def handle_message(update, context):
 
 
 def main():
-    global BOT_TOKEN, ALLOWED_CHAT_ID
+    global BOT_TOKEN, ALLOWED_CHAT_ID, DOWNLOAD_BASE_URL
     if Application is None or MessageHandler is None or filters is None:
         print("Error: python-telegram-bot is not installed. Run: pip install python-telegram-bot")
         return 1
@@ -405,6 +435,7 @@ def main():
     except Exception as e:
         print(f"Error: could not load telegram.json: {e}")
         return 1
+    DOWNLOAD_BASE_URL = load_download_base_url()
 
     application = Application.builder().token(BOT_TOKEN).build()
     application.add_handler(MessageHandler(filters.ALL, handle_message))
