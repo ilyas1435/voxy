@@ -30,4 +30,4 @@ Optional Telegram notifications: copy `telegram.example.json` to `telegram.json`
 python3 bot.py
 ```
 
-Send the bot a `.txt` or `.zip` file. It saves the file, replies that processing started, runs `script.py` in the background, then sends back the result from `voxy_output/` (or the error log if processing fails).
+Send the bot a `.txt` or `.zip` file. It saves the file, replies with a short confirmation (name, size, started), runs `script.py` in the background, then sends one final Arabic summary with the status, output path and size in `voxy_output/`, time taken, and active vs. exhausted API key counts. The generated zip stays on the server in `voxy_output/` and is not uploaded back to Telegram. While the bot runs `script.py`, the script's own duplicate Telegram notifications are suppressed so the bot summary is the only report.

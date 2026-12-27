@@ -2,9 +2,13 @@
 """Telegram bot front-end for script.py (only the configured chat is accepted)."""
 
 import asyncio
+import hashlib
 import json
 import os
 import sys
+import time
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 try:
     from telegram.ext import Application, MessageHandler, filters
@@ -18,15 +22,32 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPT_PATH = os.path.join(BASE_DIR, "script.py")
 CONFIG_PATH = os.path.join(BASE_DIR, "telegram.json")
 OUTPUT_ROOT_NAME = "voxy_output"
+PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
 BOT_TOKEN = ""
 ALLOWED_CHAT_ID = ""
 
-WELCOME_TEXT = "👋 أرسل ملف .txt أو .zip وسأحوّله إلى صوت وأرجعه لك."
+WELCOME_TEXT = "👋 أرسل ملف .txt أو .zip وسأحوّله إلى صوت وأحفظ الناتج عندي."
 UNSUPPORTED_TEXT = "⚠️ أرسل ملف .txt أو .zip فقط."
 
 _processing_lock = None
 _running_tasks = set()
+
+# Run script.py's main() with its own Telegram notifications suppressed, so the
+# bot's final summary is the only notification for a bot-triggered job.
+SCRIPT_WRAPPER = r'''
+import runpy, sys
+script_path = sys.argv[1]
+sys.argv = [script_path]
+ns = runpy.run_path(script_path, run_name="voxy_script")
+if "send_telegram_message" in ns:
+    ns["send_telegram_message"] = lambda text: False
+if "prepare_telegram_config" in ns:
+    ns["prepare_telegram_config"] = lambda: None
+main_fn = ns.get("main")
+if callable(main_fn):
+    main_fn()
+'''
 
 
 def load_config(path=None):
@@ -77,6 +98,175 @@ def was_successful(returncode, log, output_zip):
     return ("Completed " in text) or ("Skipped " in text and "already completed" in text)
 
 
+def format_file_size(size):
+    try:
+        value = float(size)
+    except (TypeError, ValueError):
+        return "0 B"
+    units = ("B", "KB", "MB", "GB", "TB")
+    idx = 0
+    while value >= 1024.0 and idx < len(units) - 1:
+        value /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f"{int(value)} B"
+    return f"{value:.2f} {units[idx]}"
+
+
+def format_elapsed_time(seconds):
+    try:
+        total = int(max(0.0, float(seconds)))
+    except (TypeError, ValueError):
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+def pacific_today(now_ts=None):
+    ts = time.time() if now_ts is None else now_ts
+    return datetime.fromtimestamp(ts, PACIFIC_TZ).strftime("%Y-%m-%d")
+
+
+def next_pacific_midnight_epoch(now_ts=None):
+    ts = time.time() if now_ts is None else now_ts
+    now = datetime.fromtimestamp(ts, PACIFIC_TZ)
+    next_day = now.date() + timedelta(days=1)
+    midnight = datetime(next_day.year, next_day.month, next_day.day, tzinfo=PACIFIC_TZ)
+    return midnight.timestamp()
+
+
+def summarize_keys_status(base_dir=None, now_ts=None):
+    """Return (active, exhausted_or_unavailable, total) using script.py's db rules."""
+    base = base_dir or BASE_DIR
+    keys_path = os.path.join(base, "api_keys.json")
+    db_path = os.path.join(base, "db.json")
+    try:
+        with open(keys_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        keys = data.get("api_keys", []) if isinstance(data, dict) else data
+        if not isinstance(keys, list):
+            return None
+        keys = [k.strip() for k in keys if isinstance(k, str) and k.strip()]
+        if not keys:
+            return None
+        db = {}
+        if os.path.isfile(db_path):
+            with open(db_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                db = loaded
+    except (OSError, ValueError, TypeError):
+        return None
+
+    now = time.time() if now_ts is None else float(now_ts)
+    today = pacific_today(now)
+    settings = db.get("settings") if isinstance(db.get("settings"), dict) else {}
+    token_limit = settings.get("token_limit_per_key", 0) or 0
+    records = db.get("keys") if isinstance(db.get("keys"), dict) else {}
+
+    active = 0
+    for key in keys:
+        fp = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+        rec = records.get(fp)
+        if not isinstance(rec, dict):
+            active += 1
+            continue
+        if rec.get("invalid"):
+            continue
+        if rec.get("date") != today:
+            active += 1
+            continue
+        if rec.get("exhausted"):
+            try:
+                until = float(rec.get("exhausted_until") or 0)
+            except (TypeError, ValueError):
+                until = 0.0
+            if until <= 0:
+                until = next_pacific_midnight_epoch(now)
+            if now < until:
+                continue
+        try:
+            cooldown_until = float(rec.get("cooldown_until") or 0)
+        except (TypeError, ValueError):
+            cooldown_until = 0.0
+        if cooldown_until > now:
+            continue
+        if token_limit > 0 and (rec.get("used_tokens_today", 0) or 0) >= token_limit:
+            continue
+        active += 1
+
+    total = len(keys)
+    return active, total - active, total
+
+
+def format_started_message(file_name, size):
+    return (
+        f"📥 تم استلام الملف: {file_name}\n"
+        f"📦 الحجم: {format_file_size(size)}\n"
+        f"⏳ بدأت المعالجة..."
+    )
+
+
+def short_error_reason(log, max_chars=280):
+    lines = [ln.strip() for ln in (log or "").splitlines() if ln.strip()]
+    if not lines:
+        return "بدون تفاصيل إضافية"
+    keywords = ("error", "failed", "exception", "traceback", "fatal", "could not", "not found")
+    reason = lines[-1]
+    for line in reversed(lines):
+        lower = line.lower()
+        if any(word in lower for word in keywords):
+            reason = line
+            break
+    reason = " ".join(reason.split())
+    if len(reason) > max_chars:
+        reason = reason[: max_chars - 3] + "..."
+    return reason
+
+
+def display_output_path(output_zip, base_dir=None):
+    base = base_dir or BASE_DIR
+    try:
+        rel = os.path.relpath(output_zip, base)
+    except ValueError:
+        rel = output_zip
+    return rel.replace(os.sep, "/")
+
+
+def build_finished_summary(file_name, success, output_zip, elapsed_seconds, log, base_dir=None):
+    base = base_dir or BASE_DIR
+    if success:
+        lines = [f"✅ اكتملت المعالجة: {file_name}"]
+        try:
+            size = os.path.getsize(output_zip)
+        except OSError:
+            size = 0
+        lines.append(
+            f"📁 الناتج: {display_output_path(output_zip, base)} ({format_file_size(size)})"
+        )
+    else:
+        lines = [f"❌ فشلت المعالجة: {file_name}", "📁 الناتج: غير متاح"]
+    lines.append(f"⏱️ الوقت: {format_elapsed_time(elapsed_seconds)}")
+    if not success:
+        reason = short_error_reason(log)
+        if reason:
+            lines.append(f"⚠️ السبب: {reason}")
+    key_counts = summarize_keys_status(base)
+    if key_counts is None:
+        lines.append("🔑 المفاتيح: الحالة غير متاحة")
+    else:
+        active, inactive, total = key_counts
+        lines.append(
+            f"🔑 المفاتيح: {active} نشط | {inactive} منتهي/مستنفد (الإجمالي {total})"
+        )
+    return "\n".join(lines)
+
+
 def get_processing_lock():
     global _processing_lock
     if _processing_lock is None:
@@ -88,6 +278,8 @@ async def run_script_for_file(file_name):
     """Run script.py asynchronously, passing the filename to its input() prompt."""
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
+        "-c",
+        SCRIPT_WRAPPER,
         SCRIPT_PATH,
         cwd=BASE_DIR,
         stdin=asyncio.subprocess.PIPE,
@@ -103,63 +295,32 @@ async def run_script_for_file(file_name):
     return proc.returncode, stdout.decode("utf-8", errors="replace")
 
 
-def format_error_message(file_name, returncode, log):
-    tail = (log or "").strip() or "(no output)"
-    max_log = 3300
-    if len(tail) > max_log:
-        tail = "...\n" + tail[-max_log:]
-    code = "unknown" if returncode is None else str(returncode)
-    return f"❌ فشل معالجة {file_name} (exit code {code}):\n{tail}"
-
-
-async def send_error(bot, chat_id, file_name, returncode, log):
+async def send_summary(bot, chat_id, text):
     try:
-        await bot.send_message(
-            chat_id=chat_id,
-            text=format_error_message(file_name, returncode, log),
-        )
+        await bot.send_message(chat_id=chat_id, text=text)
     except Exception as e:
-        print(f"Failed to send Telegram error message: {type(e).__name__}")
-
-
-async def send_result(bot, chat_id, file_name, output_zip):
-    try:
-        with open(output_zip, "rb") as f:
-            await bot.send_document(
-                chat_id=chat_id,
-                document=f,
-                filename=os.path.basename(output_zip),
-                caption=f"✅ تم التحويل: {file_name}",
-            )
-    except Exception as e:
-        print(f"Failed to send result document: {type(e).__name__}")
-        try:
-            await bot.send_message(
-                chat_id=chat_id,
-                text=f"❌ تم إنشاء الناتج لكن فشل إرساله: {os.path.basename(output_zip)}",
-            )
-        except Exception:
-            pass
+        print(f"Failed to send Telegram summary: {type(e).__name__}")
 
 
 async def process_upload(bot, chat_id, file_name):
-    """Wait for the current job, run script.py, then send the zip or the error log."""
+    """Wait for the current job, run script.py, then send one final summary."""
     async with get_processing_lock():
         output_zip = output_zip_path(file_name)
+        started = time.monotonic()
         try:
             returncode, log = await run_script_for_file(file_name)
         except Exception as e:
             returncode = None
             log = f"Could not start script.py: {type(e).__name__}: {e}"
+        elapsed = time.monotonic() - started
 
         print(f"--- script.py finished for {file_name} (exit {returncode}) ---")
         if log.strip():
             print(log.rstrip())
 
-        if was_successful(returncode, log, output_zip):
-            await send_result(bot, chat_id, file_name, output_zip)
-        else:
-            await send_error(bot, chat_id, file_name, returncode, log)
+        success = was_successful(returncode, log, output_zip)
+        summary = build_finished_summary(file_name, success, output_zip, elapsed, log)
+        await send_summary(bot, chat_id, summary)
 
 
 def is_allowed_update(update):
@@ -194,12 +355,17 @@ async def handle_document(message, context, document):
         await message.reply_text("❌ تعذر تحميل الملف، حاول تاني.")
         return
 
+    try:
+        upload_size = os.path.getsize(dest_path)
+    except OSError:
+        upload_size = 0
+
     chat = getattr(message, "chat", None)
     chat_id = getattr(chat, "id", None)
     if chat_id is None:
         chat_id = str(ALLOWED_CHAT_ID)
 
-    await message.reply_text(f"⏳ جاري معالجة {file_name}...")
+    await message.reply_text(format_started_message(file_name, upload_size))
     task = asyncio.create_task(process_upload(context.bot, chat_id, file_name))
     _running_tasks.add(task)
     task.add_done_callback(_running_tasks.discard)
