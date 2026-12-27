@@ -31,7 +31,7 @@ DOWNLOAD_BASE_URL = ""
 
 WELCOME_TEXT = (
     "👋 أرسل ملف .txt أو .zip وسأحوّله إلى صوت وأحفظ الناتج عندي.\n"
-    "📋 /queue أو /status لمتابعة قائمة الانتظار، /clear لمسح المنتظرين."
+    "📋 /queue أو /status لمتابعة قائمة الانتظار، /clear لمسح المنتظرين، /clean لحذف ملفات الإدخال والإخراج."
 )
 UNSUPPORTED_TEXT = "⚠️ أرسل ملف .txt أو .zip فقط."
 
@@ -44,14 +44,18 @@ _current_job = None
 # Run script.py's main() with its own Telegram notifications suppressed, so the
 # bot's final summary is the only notification for a bot-triggered job.
 SCRIPT_WRAPPER = r'''
-import runpy, sys
+import os, sys
 script_path = sys.argv[1]
 sys.argv = [script_path]
-ns = runpy.run_path(script_path, run_name="voxy_script")
-if "send_telegram_message" in ns:
-    ns["send_telegram_message"] = lambda text: False
-if "prepare_telegram_config" in ns:
-    ns["prepare_telegram_config"] = lambda: None
+with open(script_path, "r", encoding="utf-8") as f:
+    code = compile(f.read(), script_path, "exec")
+ns = {"__name__": "voxy_script", "__file__": script_path, "__builtins__": __builtins__}
+exec(code, ns)
+# Disable script.py's own Telegram integration completely for bot runs.
+ns["TELEGRAM_FILE"] = os.devnull
+ns["load_telegram_config"] = lambda *a, **k: None
+ns["prepare_telegram_config"] = lambda *a, **k: None
+ns["send_telegram_message"] = lambda text: False
 main_fn = ns.get("main")
 if callable(main_fn):
     main_fn()
@@ -162,7 +166,11 @@ def next_pacific_midnight_epoch(now_ts=None):
 
 
 def summarize_keys_status(base_dir=None, now_ts=None):
-    """Return (active, exhausted_or_unavailable, total) using script.py's db rules."""
+    """Return (active, quota_exhausted, invalid_dead) using script.py's db rules.
+
+    Matches script.py: invalid keys are permanent; exhausted/cooldown/token-limit
+    keys are temporarily unavailable and reset with the Pacific quota day.
+    """
     base = base_dir or BASE_DIR
     keys_path = os.path.join(base, "api_keys.json")
     db_path = os.path.join(base, "db.json")
@@ -191,6 +199,8 @@ def summarize_keys_status(base_dir=None, now_ts=None):
     records = db.get("keys") if isinstance(db.get("keys"), dict) else {}
 
     active = 0
+    quota_exhausted = 0
+    invalid_dead = 0
     for key in keys:
         fp = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
         rec = records.get(fp)
@@ -198,10 +208,13 @@ def summarize_keys_status(base_dir=None, now_ts=None):
             active += 1
             continue
         if rec.get("invalid"):
+            invalid_dead += 1
             continue
         if rec.get("date") != today:
             active += 1
             continue
+
+        temporarily_unavailable = False
         if rec.get("exhausted"):
             try:
                 until = float(rec.get("exhausted_until") or 0)
@@ -210,38 +223,36 @@ def summarize_keys_status(base_dir=None, now_ts=None):
             if until <= 0:
                 until = next_pacific_midnight_epoch(now)
             if now < until:
-                continue
-        try:
-            cooldown_until = float(rec.get("cooldown_until") or 0)
-        except (TypeError, ValueError):
-            cooldown_until = 0.0
-        if cooldown_until > now:
-            continue
-        if token_limit > 0 and (rec.get("used_tokens_today", 0) or 0) >= token_limit:
-            continue
-        active += 1
+                temporarily_unavailable = True
+        if not temporarily_unavailable:
+            try:
+                cooldown_until = float(rec.get("cooldown_until") or 0)
+            except (TypeError, ValueError):
+                cooldown_until = 0.0
+            if cooldown_until > now:
+                temporarily_unavailable = True
+        if not temporarily_unavailable and token_limit > 0:
+            try:
+                used = float(rec.get("used_tokens_today", 0) or 0)
+            except (TypeError, ValueError):
+                used = 0
+            if used >= token_limit:
+                temporarily_unavailable = True
 
-    total = len(keys)
-    return active, total - active, total
+        if temporarily_unavailable:
+            quota_exhausted += 1
+        else:
+            active += 1
+
+    return active, quota_exhausted, invalid_dead
 
 
-def format_started_message(file_name, size):
-    return (
-        f"📥 تم استلام الملف: {file_name}\n"
-        f"📦 الحجم: {format_file_size(size)}\n"
-        f"⏳ بدأت المعالجة..."
-    )
+def format_processing_message(file_name, size):
+    return f"⏳ جاري معالجة: {file_name} ({format_file_size(size)})"
 
 
 def format_queued_message(file_name, size, position):
-    return (
-        f"📥 تم استلام الملف: {file_name} — في قائمة الانتظار (رقم {position})\n"
-        f"📦 الحجم: {format_file_size(size)}"
-    )
-
-
-def format_begin_processing_message(file_name):
-    return f"⏳ بدأت معالجة: {file_name}"
+    return f"🕒 في الطابور (رقم {position}): {file_name} ({format_file_size(size)})"
 
 
 def parse_command(text):
@@ -320,32 +331,45 @@ def clear_pending_jobs():
     return cleared
 
 
-def enqueue_job(bot, chat_id, file_name):
+def is_bot_busy():
+    """True while a job is running or waiting items remain in the queue."""
+    queue = get_job_queue()
+    worker_active = _worker_task is not None and not _worker_task.done()
+    return bool(
+        _current_job is not None
+        or worker_active
+        or not queue.empty()
+    )
+
+
+def enqueue_job(bot, chat_id, file_name, upload_size=0):
     """Add a downloaded file to the FIFO queue and start the worker if idle."""
     global _worker_task, _current_job
     queue = get_job_queue()
+    worker_active = _worker_task is not None and not _worker_task.done()
     item = {
         "bot": bot,
         "chat_id": chat_id,
         "file_name": file_name,
-        "notify_start": True,
+        "upload_size": upload_size,
+        "message_id": None,
+        "was_queued": worker_active,
+        "ready": asyncio.Event(),
     }
 
-    worker_active = _worker_task is not None and not _worker_task.done()
     if not worker_active:
         # The first job becomes the running job immediately (so /clear can never
         # remove it) and is handed directly to the worker.
-        item["notify_start"] = False
         _current_job = item
         task = asyncio.create_task(queue_worker(item))
         _worker_task = task
         _running_tasks.add(task)
         task.add_done_callback(_running_tasks.discard)
-        return False, 0
+        return False, 0, item
 
     position = (1 if _current_job is not None else 0) + queue.qsize() + 1
     queue.put_nowait(item)
-    return True, position
+    return True, position, item
 
 
 async def queue_worker(first_item=None):
@@ -366,13 +390,19 @@ async def queue_worker(first_item=None):
                 _current_job = item
                 from_queue = True
             try:
-                if item.get("notify_start"):
-                    await send_summary(
+                ready = item.get("ready")
+                if ready is not None:
+                    await ready.wait()
+                if item.get("was_queued"):
+                    await edit_status_message(
                         item["bot"],
                         item["chat_id"],
-                        format_begin_processing_message(item["file_name"]),
+                        item.get("message_id"),
+                        format_processing_message(
+                            item["file_name"], item.get("upload_size", 0)
+                        ),
                     )
-                await process_upload(item["bot"], item["chat_id"], item["file_name"])
+                await process_upload(item)
             except Exception as e:
                 print(f"Queue worker error for {item.get('file_name')}: {type(e).__name__}")
             finally:
@@ -424,6 +454,17 @@ def build_download_link(download_base_url, output_zip):
     return f"{base_url}/{quote(file_name, safe='')}"
 
 
+def build_key_status_line(base_dir=None):
+    key_counts = summarize_keys_status(base_dir)
+    if key_counts is None:
+        return "🔑 المفاتيح: الحالة غير متاحة"
+    active, quota_exhausted, invalid_dead = key_counts
+    return (
+        f"🔑 المفاتيح: {active} نشط | {quota_exhausted} مستنفد مؤقتاً | "
+        f"{invalid_dead} تالف"
+    )
+
+
 def build_finished_summary(file_name, success, output_zip, elapsed_seconds, log, base_dir=None,
                            download_base_url=None):
     base = base_dir or BASE_DIR
@@ -435,27 +476,17 @@ def build_finished_summary(file_name, success, output_zip, elapsed_seconds, log,
             size = os.path.getsize(output_zip)
         except OSError:
             size = 0
-        lines.append(
-            f"📁 الناتج: {display_output_path(output_zip, base)} ({format_file_size(size)})"
-        )
+        lines.append(f"📁 الناتج: ({format_file_size(size)})")
         link = build_download_link(download_base_url, output_zip)
         if link:
-            lines.append(f"🔗 التحميل: {link}")
+            lines.append(link)
     else:
         lines = [f"❌ فشلت المعالجة: {file_name}", "📁 الناتج: غير متاح"]
-    lines.append(f"⏱️ الوقت: {format_elapsed_time(elapsed_seconds)}")
-    if not success:
         reason = short_error_reason(log)
         if reason:
             lines.append(f"⚠️ السبب: {reason}")
-    key_counts = summarize_keys_status(base)
-    if key_counts is None:
-        lines.append("🔑 المفاتيح: الحالة غير متاحة")
-    else:
-        active, inactive, total = key_counts
-        lines.append(
-            f"🔑 المفاتيح: {active} نشط | {inactive} منتهي/مستنفد (الإجمالي {total})"
-        )
+    lines.append(f"⏱️ الوقت: {format_elapsed_time(elapsed_seconds)}")
+    lines.append(build_key_status_line(base))
     return "\n".join(lines)
 
 
@@ -494,8 +525,38 @@ async def send_summary(bot, chat_id, text):
         print(f"Failed to send Telegram summary: {type(e).__name__}")
 
 
-async def process_upload(bot, chat_id, file_name):
-    """Run one file through script.py and send its final summary."""
+async def edit_status_message(bot, chat_id, message_id, text):
+    """Edit the live status message; returns True on success."""
+    if message_id is None:
+        return False
+    try:
+        await bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            disable_web_page_preview=True,
+        )
+        return True
+    except TypeError:
+        # Older/newer python-telegram-bot may use link_preview_options instead.
+        try:
+            await bot.edit_message_text(
+                chat_id=chat_id, message_id=message_id, text=text
+            )
+            return True
+        except Exception as e:
+            print(f"Failed to edit Telegram message: {type(e).__name__}")
+            return False
+    except Exception as e:
+        print(f"Failed to edit Telegram message: {type(e).__name__}")
+        return False
+
+
+async def process_upload(item):
+    """Run one file through script.py and update its single status message."""
+    bot = item["bot"]
+    chat_id = item["chat_id"]
+    file_name = item["file_name"]
     output_zip = output_zip_path(file_name)
     started = time.monotonic()
     try:
@@ -511,7 +572,52 @@ async def process_upload(bot, chat_id, file_name):
 
     success = was_successful(returncode, log, output_zip)
     summary = build_finished_summary(file_name, success, output_zip, elapsed, log)
-    await send_summary(bot, chat_id, summary)
+    edited = await edit_status_message(
+        bot, chat_id, item.get("message_id"), summary
+    )
+    if not edited:
+        await send_summary(bot, chat_id, summary)
+
+
+def clean_inputs_and_outputs(base_dir=None):
+    """Delete top-level input .txt/.zip files and generated .zip files in voxy_output/."""
+    base = base_dir or BASE_DIR
+    deleted = 0
+    freed = 0
+    failed = 0
+
+    def remove_file(path):
+        nonlocal deleted, freed, failed
+        try:
+            size = os.path.getsize(path)
+            os.remove(path)
+        except OSError:
+            failed += 1
+            return
+        deleted += 1
+        freed += size
+
+    try:
+        entries = os.listdir(base)
+    except OSError:
+        entries = []
+    for name in entries:
+        if not name.lower().endswith((".txt", ".zip")):
+            continue
+        path = os.path.join(base, name)
+        if os.path.isfile(path):
+            remove_file(path)
+
+    output_dir = os.path.join(base, OUTPUT_ROOT_NAME)
+    if os.path.isdir(output_dir):
+        for root, _dirs, files in os.walk(output_dir):
+            for name in files:
+                if not name.lower().endswith(".zip"):
+                    continue
+                path = os.path.join(root, name)
+                if os.path.isfile(path):
+                    remove_file(path)
+    return deleted, freed, failed
 
 
 def is_allowed_update(update):
@@ -556,11 +662,19 @@ async def handle_document(message, context, document):
     if chat_id is None:
         chat_id = str(ALLOWED_CHAT_ID)
 
-    worker_active, position = enqueue_job(context.bot, chat_id, file_name)
-    if not worker_active:
-        await message.reply_text(format_started_message(file_name, upload_size))
-    else:
-        await message.reply_text(format_queued_message(file_name, upload_size, position))
+    worker_active, position, item = enqueue_job(
+        context.bot, chat_id, file_name, upload_size
+    )
+    try:
+        if not worker_active:
+            status_text = format_processing_message(file_name, upload_size)
+        else:
+            status_text = format_queued_message(file_name, upload_size, position)
+        sent = await message.reply_text(status_text)
+        item["message_id"] = getattr(sent, "message_id", None)
+    finally:
+        # Always release the worker even if replying failed.
+        item["ready"].set()
 
 
 async def handle_message(update, context):
@@ -593,6 +707,21 @@ async def handle_message(update, context):
             reply = "📭 قائمة الانتظار فاضية."
         if current_file:
             reply += f"\n⏳ العملية الحالية مستمرة: {current_file}"
+        await message.reply_text(reply)
+    elif command == "/clean":
+        if is_bot_busy():
+            await message.reply_text(
+                "⚠️ ما ينفعش أنظف دلوقتي: فيه ملف قيد المعالجة أو في الطابور.\n"
+                "استنى يخلص أو استخدم /clear لمسح المنتظرين الأول."
+            )
+            return
+        deleted, freed, failed = clean_inputs_and_outputs()
+        if deleted:
+            reply = f"🧹 تم حذف {deleted} ملف وتحرير {format_file_size(freed)} من المساحة."
+        else:
+            reply = "🧹 لا توجد ملفات .txt أو .zip للحذف."
+        if failed:
+            reply += f"\n⚠️ فشل حذف {failed} ملف."
         await message.reply_text(reply)
     elif text:
         await message.reply_text(UNSUPPORTED_TEXT)
