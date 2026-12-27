@@ -29,11 +29,17 @@ BOT_TOKEN = ""
 ALLOWED_CHAT_ID = ""
 DOWNLOAD_BASE_URL = ""
 
-WELCOME_TEXT = "👋 أرسل ملف .txt أو .zip وسأحوّله إلى صوت وأحفظ الناتج عندي."
+WELCOME_TEXT = (
+    "👋 أرسل ملف .txt أو .zip وسأحوّله إلى صوت وأحفظ الناتج عندي.\n"
+    "📋 /queue أو /status لمتابعة قائمة الانتظار، /clear لمسح المنتظرين."
+)
 UNSUPPORTED_TEXT = "⚠️ أرسل ملف .txt أو .zip فقط."
 
 _processing_lock = None
 _running_tasks = set()
+_job_queue = None
+_worker_task = None
+_current_job = None
 
 # Run script.py's main() with its own Telegram notifications suppressed, so the
 # bot's final summary is the only notification for a bot-triggered job.
@@ -227,6 +233,162 @@ def format_started_message(file_name, size):
     )
 
 
+def format_queued_message(file_name, size, position):
+    return (
+        f"📥 تم استلام الملف: {file_name} — في قائمة الانتظار (رقم {position})\n"
+        f"📦 الحجم: {format_file_size(size)}"
+    )
+
+
+def format_begin_processing_message(file_name):
+    return f"⏳ بدأت معالجة: {file_name}"
+
+
+def parse_command(text):
+    """Return the lower-case /command (without @botname), or '' for plain text."""
+    text = (text or "").strip()
+    if not text.startswith("/"):
+        return ""
+    return text.split()[0].split("@", 1)[0].lower()
+
+
+def get_job_queue():
+    global _job_queue
+    if _job_queue is None:
+        _job_queue = asyncio.Queue()
+    return _job_queue
+
+
+def reset_queue_state():
+    """Reset queue globals (useful in tests and clean shutdowns)."""
+    global _job_queue, _worker_task, _current_job
+    _job_queue = None
+    _worker_task = None
+    _current_job = None
+    _running_tasks.clear()
+
+
+def get_queue_snapshot():
+    """Return (current_file_name_or_None, list_of_pending_file_names)."""
+    queue = get_job_queue()
+    pending = []
+    try:
+        queued_items = list(queue._queue)
+    except AttributeError:
+        queued_items = []
+    for item in queued_items:
+        if isinstance(item, dict):
+            pending.append(item.get("file_name", ""))
+    current = None
+    if isinstance(_current_job, dict):
+        current = _current_job.get("file_name")
+    if current is None and pending:
+        current = pending.pop(0)
+    return current, pending
+
+
+def build_queue_status_message(current_file, pending_files):
+    lines = ["📋 حالة قائمة الانتظار:"]
+    if current_file:
+        lines.append(f"⏳ قيد المعالجة: {current_file}")
+    else:
+        lines.append("✅ لا توجد ملفات قيد المعالجة حالياً.")
+    if pending_files:
+        lines.append("🕒 في الانتظار:")
+        start_pos = 2 if current_file else 1
+        for pos, name in enumerate(pending_files, start=start_pos):
+            lines.append(f"{pos}. {name}")
+    elif current_file:
+        lines.append("📭 في الانتظار: لا يوجد")
+    return "\n".join(lines)
+
+
+def clear_pending_jobs():
+    """Remove all waiting jobs from the FIFO queue without touching the running job."""
+    queue = get_job_queue()
+    cleared = 0
+    while True:
+        try:
+            queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+        cleared += 1
+        try:
+            queue.task_done()
+        except ValueError:
+            pass
+    return cleared
+
+
+def enqueue_job(bot, chat_id, file_name):
+    """Add a downloaded file to the FIFO queue and start the worker if idle."""
+    global _worker_task, _current_job
+    queue = get_job_queue()
+    item = {
+        "bot": bot,
+        "chat_id": chat_id,
+        "file_name": file_name,
+        "notify_start": True,
+    }
+
+    worker_active = _worker_task is not None and not _worker_task.done()
+    if not worker_active:
+        # The first job becomes the running job immediately (so /clear can never
+        # remove it) and is handed directly to the worker.
+        item["notify_start"] = False
+        _current_job = item
+        task = asyncio.create_task(queue_worker(item))
+        _worker_task = task
+        _running_tasks.add(task)
+        task.add_done_callback(_running_tasks.discard)
+        return False, 0
+
+    position = (1 if _current_job is not None else 0) + queue.qsize() + 1
+    queue.put_nowait(item)
+    return True, position
+
+
+async def queue_worker(first_item=None):
+    """Process queued files strictly one-by-one in FIFO order."""
+    global _worker_task, _current_job, _job_queue
+    queue = get_job_queue()
+    try:
+        while True:
+            if first_item is not None:
+                item = first_item
+                first_item = None
+                from_queue = False
+            else:
+                try:
+                    item = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                _current_job = item
+                from_queue = True
+            try:
+                if item.get("notify_start"):
+                    await send_summary(
+                        item["bot"],
+                        item["chat_id"],
+                        format_begin_processing_message(item["file_name"]),
+                    )
+                await process_upload(item["bot"], item["chat_id"], item["file_name"])
+            except Exception as e:
+                print(f"Queue worker error for {item.get('file_name')}: {type(e).__name__}")
+            finally:
+                _current_job = None
+                if from_queue:
+                    try:
+                        queue.task_done()
+                    except ValueError:
+                        pass
+    finally:
+        if _worker_task is asyncio.current_task():
+            _worker_task = None
+            if _job_queue is queue and queue.empty():
+                _job_queue = None
+
+
 def short_error_reason(log, max_chars=280):
     lines = [ln.strip() for ln in (log or "").splitlines() if ln.strip()]
     if not lines:
@@ -333,24 +495,23 @@ async def send_summary(bot, chat_id, text):
 
 
 async def process_upload(bot, chat_id, file_name):
-    """Wait for the current job, run script.py, then send one final summary."""
-    async with get_processing_lock():
-        output_zip = output_zip_path(file_name)
-        started = time.monotonic()
-        try:
-            returncode, log = await run_script_for_file(file_name)
-        except Exception as e:
-            returncode = None
-            log = f"Could not start script.py: {type(e).__name__}: {e}"
-        elapsed = time.monotonic() - started
+    """Run one file through script.py and send its final summary."""
+    output_zip = output_zip_path(file_name)
+    started = time.monotonic()
+    try:
+        returncode, log = await run_script_for_file(file_name)
+    except Exception as e:
+        returncode = None
+        log = f"Could not start script.py: {type(e).__name__}: {e}"
+    elapsed = time.monotonic() - started
 
-        print(f"--- script.py finished for {file_name} (exit {returncode}) ---")
-        if log.strip():
-            print(log.rstrip())
+    print(f"--- script.py finished for {file_name} (exit {returncode}) ---")
+    if log.strip():
+        print(log.rstrip())
 
-        success = was_successful(returncode, log, output_zip)
-        summary = build_finished_summary(file_name, success, output_zip, elapsed, log)
-        await send_summary(bot, chat_id, summary)
+    success = was_successful(returncode, log, output_zip)
+    summary = build_finished_summary(file_name, success, output_zip, elapsed, log)
+    await send_summary(bot, chat_id, summary)
 
 
 def is_allowed_update(update):
@@ -395,10 +556,11 @@ async def handle_document(message, context, document):
     if chat_id is None:
         chat_id = str(ALLOWED_CHAT_ID)
 
-    await message.reply_text(format_started_message(file_name, upload_size))
-    task = asyncio.create_task(process_upload(context.bot, chat_id, file_name))
-    _running_tasks.add(task)
-    task.add_done_callback(_running_tasks.discard)
+    worker_active, position = enqueue_job(context.bot, chat_id, file_name)
+    if not worker_active:
+        await message.reply_text(format_started_message(file_name, upload_size))
+    else:
+        await message.reply_text(format_queued_message(file_name, upload_size, position))
 
 
 async def handle_message(update, context):
@@ -416,8 +578,22 @@ async def handle_message(update, context):
         return
 
     text = (getattr(message, "text", None) or "").strip()
-    if text.startswith("/start") or text.startswith("/help"):
+    command = parse_command(text)
+    if command in ("/start", "/help"):
         await message.reply_text(WELCOME_TEXT)
+    elif command in ("/queue", "/status"):
+        current_file, pending_files = get_queue_snapshot()
+        await message.reply_text(build_queue_status_message(current_file, pending_files))
+    elif command == "/clear":
+        current_file, _ = get_queue_snapshot()
+        cleared = clear_pending_jobs()
+        if cleared:
+            reply = f"🧹 تم مسح {cleared} ملف من قائمة الانتظار."
+        else:
+            reply = "📭 قائمة الانتظار فاضية."
+        if current_file:
+            reply += f"\n⏳ العملية الحالية مستمرة: {current_file}"
+        await message.reply_text(reply)
     elif text:
         await message.reply_text(UNSUPPORTED_TEXT)
 
