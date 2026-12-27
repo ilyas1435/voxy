@@ -707,6 +707,79 @@ def output_paths_for_base(base_path, group_count):
     return [f"{base_path}_part{i:02d}.mp3" for i in range(1, group_count + 1)]
 
 
+def standalone_output_zip_path(base_path):
+    """Zip name for a standalone txt output: voxy_output/<base_name>.zip."""
+    return os.path.join(os.getcwd(), OUTPUT_ROOT_NAME, os.path.basename(base_path) + ".zip")
+
+
+def is_standalone_output_zip(zip_path, base_path):
+    """Return True if zip_path exists and contains only this base's mp3 files."""
+    if not os.path.isfile(zip_path) or os.path.getsize(zip_path) <= 0:
+        return False
+    base_name = os.path.basename(base_path)
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            names = [name for name in zf.namelist() if not name.endswith("/")]
+    except (OSError, zipfile.BadZipFile):
+        return False
+    if not names:
+        return False
+    for name in names:
+        if not name.lower().endswith(".mp3"):
+            return False
+        stem = name[:-4]
+        if stem == base_name:
+            continue
+        if stem.startswith(base_name + "_part"):
+            suffix = stem[len(base_name) + 5:]
+            if suffix.isdigit():
+                continue
+        return False
+    return True
+
+
+def package_output_mp3s(base_path, mp3_paths):
+    """Write mp3s into the standalone output zip, verify it, then delete the mp3s."""
+    if not mp3_paths:
+        raise RuntimeError("No audio outputs to package")
+    output_zip = standalone_output_zip_path(base_path)
+    os.makedirs(os.path.dirname(output_zip), exist_ok=True)
+    tmp_zip = output_zip + ".tmp"
+    if os.path.exists(tmp_zip):
+        os.remove(tmp_zip)
+    members = []
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            for mp3_path in mp3_paths:
+                if not os.path.isfile(mp3_path):
+                    raise RuntimeError(f"Missing output file: {mp3_path}")
+                name = os.path.basename(mp3_path)
+                if name in members:
+                    raise RuntimeError(f"Duplicate output name: {name}")
+                members.append(name)
+                zf.write(mp3_path, arcname=name)
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                raise RuntimeError(f"Corrupted zip entry: {bad}")
+            if sorted(zf.namelist()) != sorted(members):
+                raise RuntimeError("Zip entry count mismatch")
+        os.replace(tmp_zip, output_zip)
+    except Exception:
+        if os.path.exists(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except OSError:
+                pass
+        raise
+    for mp3_path in mp3_paths:
+        try:
+            os.remove(mp3_path)
+        except OSError as e:
+            print(f"Warning: could not remove {mp3_path}: {e}")
+    return output_zip
+
+
 def convert_wav_to_mp3(wav_path, mp3_path, bitrate=MP3_BITRATE):
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
@@ -723,10 +796,12 @@ def convert_wav_to_mp3(wav_path, mp3_path, bitrate=MP3_BITRATE):
         )
 
 
-def is_file_completed(base_path, temp_dir):
-    """Completed means no temp dir is left and final mp3 file(s) exist."""
+def is_file_completed(base_path, temp_dir, package_output=False):
+    """Completed means no temp dir is left and final output(s) exist."""
     if os.path.isdir(temp_dir):
         return False
+    if package_output:
+        return is_standalone_output_zip(standalone_output_zip_path(base_path), base_path)
     if os.path.exists(base_path + ".mp3"):
         return True
     return bool(glob.glob(base_path + "_part*.mp3"))
@@ -978,24 +1053,58 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
     return False
 
 
-def process_txt_file(txt_file, index, total_files):
+def process_txt_file(txt_file, index, total_files, package_output=True):
     base_path = os.path.splitext(txt_file)[0]
     base_name = os.path.basename(base_path)
     temp_dir = os.path.join(os.path.dirname(txt_file), f"temp_{base_name}")
     progress_tag = f"[{index}/{total_files}]"
 
     # 1) Already completed?
-    if is_file_completed(base_path, temp_dir):
+    if is_file_completed(base_path, temp_dir, package_output=package_output):
+        if package_output:
+            for mp3_path in discover_output_mp3s(base_path):
+                try:
+                    os.remove(mp3_path)
+                except OSError:
+                    pass
         print(f"Skipped {txt_file} (already completed)")
         return "completed"
 
-    # 2) Completed legacy wav from an older version?
-    try:
-        if convert_existing_wav(base_path, temp_dir):
+    # 2) Completed legacy wav or mp3 files from an older version?
+    if not os.path.isdir(temp_dir):
+        try:
+            converted = convert_existing_wav(base_path, temp_dir)
+        except Exception as e:
+            print(f"   Failed to convert existing {base_path}.wav to mp3: {e}")
+            return "failed"
+        if converted:
+            if not package_output:
+                return "completed"
+            try:
+                output_zip = package_output_mp3s(
+                    base_path, discover_output_mp3s(base_path)
+                )
+            except Exception as e:
+                print(f"   Failed to package existing mp3 files for {txt_file}: {e}")
+                return "failed"
+            print(f"Completed {base_name}: {output_zip}")
             return "completed"
-    except Exception as e:
-        print(f"   Failed to convert existing {base_path}.wav to mp3: {e}")
-        return "failed"
+        if package_output:
+            existing_mp3s = discover_output_mp3s(base_path)
+            if existing_mp3s:
+                try:
+                    output_zip = package_output_mp3s(base_path, existing_mp3s)
+                except Exception as e:
+                    print(f"   Failed to package existing mp3 files for {txt_file}: {e}")
+                    return "failed"
+                legacy_wav = base_path + ".wav"
+                if os.path.exists(legacy_wav):
+                    try:
+                        os.remove(legacy_wav)
+                    except OSError:
+                        pass
+                print(f"Completed {base_name}: {output_zip}")
+                return "completed"
 
     # 3) Read text and split at sentence boundaries
     try:
@@ -1086,6 +1195,16 @@ def process_txt_file(txt_file, index, total_files):
     legacy_wav = base_path + ".wav"
     if os.path.exists(legacy_wav):
         os.remove(legacy_wav)
+
+    if package_output:
+        try:
+            output_zip = package_output_mp3s(base_path, output_mp3s)
+        except Exception as e:
+            print(f"   Failed to package output zip for {txt_file}: {e}")
+            return "failed"
+        shutil.rmtree(temp_dir)
+        print(f"Completed {base_name}: {output_zip}")
+        return "completed"
 
     shutil.rmtree(temp_dir)
     print(f"Completed {base_name}: {', '.join(output_mp3s)}")
@@ -1442,7 +1561,7 @@ def process_zip_file(zip_path, index, total_inputs):
 
         abs_txt = os.path.join(work_dir, *rel.split("/"))
         print(f"Job #{job_id}: file {f_idx}/{len(txt_files)} -> {rel}")
-        result = process_txt_file(abs_txt, f_idx, len(txt_files))
+        result = process_txt_file(abs_txt, f_idx, len(txt_files), package_output=False)
         base_path = os.path.splitext(abs_txt)[0]
 
         if result == "completed":
