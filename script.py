@@ -21,6 +21,7 @@ TELEGRAM_FILE = os.path.join(BASE_DIR, "telegram.json")
 
 WORK_ROOT_NAME = "voxy_work"
 OUTPUT_ROOT_NAME = "voxy_output"
+BOOK_ZIPS_DIR_NAME = "_voxy_book_zips"  # per-book zips staged inside a zip job work dir
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")  # Gemini daily quota reset timezone
 
 MAX_CHARS_PER_CHUNK = 10000          # max characters per API request
@@ -225,33 +226,44 @@ def notify_standalone_completed(base_name, output_zip, audio_count, elapsed_seco
     send_telegram_message(text)
 
 
-def notify_zip_file_completed(job_id, zip_name, rel_txt, audio_count, elapsed_seconds):
-    text = (
-        "✅ تم الانتهاء من الملف\n"
-        f"📄 الملف: {rel_txt}\n"
-        f"🗂️ المهمة: #{job_id} ({zip_name})\n"
-        f"🎧 عدد الملفات الصوتية: {audio_count}\n"
-        f"⏱️ وقت المعالجة: {format_elapsed_time(elapsed_seconds)}\n"
-        f"🕒 وقت الانتهاء: {now_str()}"
-    )
-    send_telegram_message(text)
+def notify_zip_file_completed(
+    job_id, zip_name, rel_txt, audio_count, elapsed_seconds, book_zip=None
+):
+    lines = [
+        "✅ تم الانتهاء من الملف",
+        f"📄 الملف: {rel_txt}",
+        f"🗂️ المهمة: #{job_id} ({zip_name})",
+    ]
+    if book_zip:
+        lines.append(f"📚 أرشيف الكتاب: {book_zip}")
+    lines.extend([
+        f"🎧 عدد الملفات الصوتية: {audio_count}",
+        f"⏱️ وقت المعالجة: {format_elapsed_time(elapsed_seconds)}",
+        f"🕒 وقت الانتهاء: {now_str()}",
+    ])
+    send_telegram_message("\n".join(lines))
 
 
 def notify_zip_job_completed(
     job_id, zip_name, output_zip, packed_mp3s,
-    completed_count, skipped_count, failed_count, elapsed_seconds
+    completed_count, skipped_count, failed_count, elapsed_seconds,
+    book_count=None
 ):
-    text = (
-        "🎉 تم الانتهاء من المهمة\n"
-        f"🆔 رقم المهمة: #{job_id}\n"
-        f"🗂️ الأرشيف: {zip_name}\n"
-        f"✅ ملفات مكتملة: {completed_count} | ⏭️ فارغة: {skipped_count} | ❌ فاشلة: {failed_count}\n"
-        f"🎧 إجمالي الملفات الصوتية: {packed_mp3s}\n"
-        f"📦 الناتج: {display_path(output_zip)}\n"
-        f"⏱️ مدة التنفيذ: {format_elapsed_time(elapsed_seconds)}\n"
-        f"🕒 وقت الانتهاء: {now_str()}"
-    )
-    send_telegram_message(text)
+    lines = [
+        "🎉 تم الانتهاء من المهمة",
+        f"🆔 رقم المهمة: #{job_id}",
+        f"🗂️ الأرشيف: {zip_name}",
+        f"✅ ملفات مكتملة: {completed_count} | ⏭️ فارغة: {skipped_count} | ❌ فاشلة: {failed_count}",
+    ]
+    if book_count is not None:
+        lines.append(f"📚 عدد ملفات الكتب المضغوطة: {book_count}")
+    lines.extend([
+        f"🎧 إجمالي الملفات الصوتية: {packed_mp3s}",
+        f"📦 الناتج: {display_path(output_zip)}",
+        f"⏱️ مدة التنفيذ: {format_elapsed_time(elapsed_seconds)}",
+        f"🕒 وقت الانتهاء: {now_str()}",
+    ])
+    send_telegram_message("\n".join(lines))
 
 
 def key_fingerprint(key):
@@ -890,11 +902,10 @@ def standalone_output_zip_path(base_path):
     return os.path.join(os.getcwd(), OUTPUT_ROOT_NAME, os.path.basename(base_path) + ".zip")
 
 
-def is_standalone_output_zip(zip_path, base_path):
-    """Return True if zip_path exists and contains only this base's mp3 files."""
+def is_mp3_zip_for_base(zip_path, base_name):
+    """Return True if zip_path exists and contains only mp3s for this book base."""
     if not os.path.isfile(zip_path) or os.path.getsize(zip_path) <= 0:
         return False
-    base_name = os.path.basename(base_path)
     try:
         with zipfile.ZipFile(zip_path, "r") as zf:
             names = [name for name in zf.namelist() if not name.endswith("/")]
@@ -916,13 +927,41 @@ def is_standalone_output_zip(zip_path, base_path):
     return True
 
 
-def package_output_mp3s(base_path, mp3_paths):
-    """Write mp3s into the standalone output zip, verify it, then delete the mp3s."""
+def is_standalone_output_zip(zip_path, base_path):
+    """Return True if zip_path exists and contains only this base's mp3 files."""
+    return is_mp3_zip_for_base(zip_path, os.path.basename(base_path))
+
+
+def book_zip_name_for_txt(rel_txt):
+    """Name of one book's zip inside the master archive (same folders as the txt)."""
+    rel = rel_txt.replace("\\", "/").lstrip("/")
+    root, _ = os.path.splitext(rel)
+    return root + ".zip"
+
+
+def book_zip_staging_path(work_dir, rel_txt):
+    """Absolute path of a per-book zip staged inside a zip job's work folder."""
+    rel_zip = book_zip_name_for_txt(rel_txt)
+    return os.path.join(work_dir, BOOK_ZIPS_DIR_NAME, *rel_zip.split("/"))
+
+
+def count_mp3s_in_zip(zip_path):
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            return sum(
+                1 for name in zf.namelist()
+                if not name.endswith("/") and name.lower().endswith(".mp3")
+            )
+    except (OSError, zipfile.BadZipFile):
+        return 0
+
+
+def package_mp3s_to_zip(zip_path, mp3_paths, delete_mp3s=True):
+    """Write flat mp3s into zip_path, verify it, then delete the source mp3s."""
     if not mp3_paths:
         raise RuntimeError("No audio outputs to package")
-    output_zip = standalone_output_zip_path(base_path)
-    os.makedirs(os.path.dirname(output_zip), exist_ok=True)
-    tmp_zip = output_zip + ".tmp"
+    os.makedirs(os.path.dirname(zip_path), exist_ok=True)
+    tmp_zip = zip_path + ".tmp"
     if os.path.exists(tmp_zip):
         os.remove(tmp_zip)
     members = []
@@ -942,7 +981,7 @@ def package_output_mp3s(base_path, mp3_paths):
                 raise RuntimeError(f"Corrupted zip entry: {bad}")
             if sorted(zf.namelist()) != sorted(members):
                 raise RuntimeError("Zip entry count mismatch")
-        os.replace(tmp_zip, output_zip)
+        os.replace(tmp_zip, zip_path)
     except Exception:
         if os.path.exists(tmp_zip):
             try:
@@ -950,12 +989,18 @@ def package_output_mp3s(base_path, mp3_paths):
             except OSError:
                 pass
         raise
-    for mp3_path in mp3_paths:
-        try:
-            os.remove(mp3_path)
-        except OSError as e:
-            print(f"Warning: could not remove {mp3_path}: {e}")
-    return output_zip
+    if delete_mp3s:
+        for mp3_path in mp3_paths:
+            try:
+                os.remove(mp3_path)
+            except OSError as e:
+                print(f"Warning: could not remove {mp3_path}: {e}")
+    return zip_path
+
+
+def package_output_mp3s(base_path, mp3_paths):
+    """Write mp3s into the standalone output zip, verify it, then delete the mp3s."""
+    return package_mp3s_to_zip(standalone_output_zip_path(base_path), mp3_paths)
 
 
 def convert_wav_to_mp3(wav_path, mp3_path, bitrate=MP3_BITRATE):
@@ -1526,26 +1571,66 @@ def cleanup_work_dir(work_dir):
         pass
 
 
+def ensure_book_zip(work_dir, rel_txt, entry, base_path):
+    """Return True if a completed txt entry has a valid staged per-book zip.
+
+    Also migrates older in-progress zip jobs whose completed entries still list
+    plain mp3 outputs: those mp3s are packaged into the book zip and removed.
+    """
+    base_name = os.path.splitext(os.path.basename(rel_txt))[0]
+    rel_zip = book_zip_name_for_txt(rel_txt)
+    stage_path = book_zip_staging_path(work_dir, rel_txt)
+    if is_mp3_zip_for_base(stage_path, base_name):
+        entry["outputs"] = [rel_zip]
+        if not entry.get("audio_count"):
+            entry["audio_count"] = count_mp3s_in_zip(stage_path)
+        return True
+
+    mp3_paths = []
+    for rel_out in entry.get("outputs", []) or []:
+        rel_out = str(rel_out).replace("\\", "/")
+        if not rel_out.lower().endswith(".mp3"):
+            continue
+        abs_out = os.path.join(work_dir, *rel_out.split("/"))
+        if os.path.isfile(abs_out):
+            mp3_paths.append(abs_out)
+    if not mp3_paths:
+        mp3_paths = discover_output_mp3s(base_path)
+    if not mp3_paths:
+        return False
+
+    package_mp3s_to_zip(stage_path, mp3_paths)
+    entry["outputs"] = [rel_zip]
+    entry["audio_count"] = len(mp3_paths)
+    return True
+
+
 def write_output_zip(work_dir, output_zip, files):
-    """Package generated mp3s preserving their relative folder structure."""
+    """Package per-book zip archives into the master zip, preserving folders."""
+    staging_root = os.path.join(work_dir, BOOK_ZIPS_DIR_NAME)
     output_items = []
     used_names = set()
     for rel_txt in sorted(files):
         entry = files[rel_txt]
         if entry.get("status") != "completed":
             continue
-        for rel_out in entry.get("outputs", []):
-            rel_out = rel_out.replace("\\", "/")
-            abs_out = os.path.join(work_dir, *rel_out.split("/"))
-            if not os.path.isfile(abs_out):
-                raise RuntimeError(f"Missing output file: {rel_out}")
-            if rel_out in used_names:
-                raise RuntimeError(f"Duplicate output path: {rel_out}")
-            used_names.add(rel_out)
-            output_items.append((abs_out, rel_out))
+        rel_zip = book_zip_name_for_txt(rel_txt)
+        outputs = entry.get("outputs", []) or []
+        if outputs != [rel_zip]:
+            raise RuntimeError(f"Unexpected outputs for {rel_txt}: {outputs}")
+        abs_out = os.path.join(staging_root, *rel_zip.split("/"))
+        if not os.path.isfile(abs_out):
+            raise RuntimeError(f"Missing book archive: {rel_zip}")
+        base_name = os.path.splitext(os.path.basename(rel_txt))[0]
+        if not is_mp3_zip_for_base(abs_out, base_name):
+            raise RuntimeError(f"Invalid book archive: {rel_zip}")
+        if rel_zip in used_names:
+            raise RuntimeError(f"Duplicate output path: {rel_zip}")
+        used_names.add(rel_zip)
+        output_items.append((abs_out, rel_zip))
 
     if not output_items:
-        raise RuntimeError("No audio outputs to package")
+        raise RuntimeError("No book archives to package")
 
     os.makedirs(os.path.dirname(output_zip), exist_ok=True)
     tmp_zip = output_zip + ".tmp"
@@ -1720,7 +1805,7 @@ def process_zip_file(zip_path, index, total_inputs):
 
     for rel in txt_files:
         if rel not in files:
-            files[rel] = {"status": "pending", "outputs": []}
+            files[rel] = {"status": "pending", "outputs": [], "audio_count": 0}
 
     update_job(
         job,
@@ -1734,39 +1819,52 @@ def process_zip_file(zip_path, index, total_inputs):
 
     for f_idx, rel in enumerate(txt_files, start=1):
         entry = files[rel]
+        abs_txt = os.path.join(work_dir, *rel.split("/"))
+        base_path = os.path.splitext(abs_txt)[0]
         if entry.get("status") == "completed":
-            outs = entry.get("outputs", [])
-            if outs and all(
-                os.path.isfile(os.path.join(work_dir, *o.split("/"))) for o in outs
-            ):
+            try:
+                ready = ensure_book_zip(work_dir, rel, entry, base_path)
+            except Exception as e:
+                print(f"Warning job #{job_id}: could not prepare book zip for {rel}: {e}")
+                ready = False
+            if ready:
                 print(f"Job #{job_id}: already completed {rel}")
+                update_job(job, files=files)
                 continue
             entry["status"] = "pending"
             entry["outputs"] = []
+            entry["audio_count"] = 0
         elif entry.get("status") == "empty":
             print(f"Job #{job_id}: already skipped empty {rel}")
             continue
 
-        abs_txt = os.path.join(work_dir, *rel.split("/"))
         print(f"Job #{job_id}: file {f_idx}/{len(txt_files)} -> {rel}")
         file_start = time.time()
         result = process_txt_file(abs_txt, f_idx, len(txt_files), package_output=False)
         file_elapsed = time.time() - file_start
-        base_path = os.path.splitext(abs_txt)[0]
 
         if result == "completed":
-            outs = [
-                os.path.relpath(p, work_dir).replace(os.sep, "/")
-                for p in discover_output_mp3s(base_path)
-            ]
-            entry["status"] = "completed"
-            entry["outputs"] = sorted(outs)
-            notify_zip_file_completed(
-                job_id, os.path.basename(abs_zip), rel, len(entry["outputs"]), file_elapsed
-            )
+            mp3_paths = discover_output_mp3s(base_path)
+            rel_zip = book_zip_name_for_txt(rel)
+            try:
+                package_mp3s_to_zip(book_zip_staging_path(work_dir, rel), mp3_paths)
+            except Exception as e:
+                print(f"Error job #{job_id}: could not create book zip for {rel}: {e}")
+                entry["status"] = "failed"
+                entry["outputs"] = []
+                entry["audio_count"] = 0
+            else:
+                entry["status"] = "completed"
+                entry["outputs"] = [rel_zip]
+                entry["audio_count"] = len(mp3_paths)
+                notify_zip_file_completed(
+                    job_id, os.path.basename(abs_zip), rel, len(mp3_paths),
+                    file_elapsed, book_zip=rel_zip
+                )
         elif result == "empty":
             entry["status"] = "empty"
             entry["outputs"] = []
+            entry["audio_count"] = 0
         elif result == "stopped" or stop_everything:
             update_job(
                 job,
@@ -1780,6 +1878,7 @@ def process_zip_file(zip_path, index, total_inputs):
         else:
             entry["status"] = "failed"
             entry["outputs"] = []
+            entry["audio_count"] = 0
 
         completed_count, skipped_count, failed_count = summarize_job_files(files)
         update_job(
@@ -1829,8 +1928,13 @@ def process_zip_file(zip_path, index, total_inputs):
     output_zip = job.get("output_zip") or os.path.join(
         os.getcwd(), OUTPUT_ROOT_NAME, f"{stem}_mp3_{job_id}.zip"
     )
+    total_audio = sum(
+        int(entry.get("audio_count", 0) or 0)
+        for entry in files.values()
+        if isinstance(entry, dict) and entry.get("status") == "completed"
+    )
     update_job(job, status="packaging", files=files, error="")
-    print(f"Job #{job_id}: creating output zip {output_zip} ...")
+    print(f"Job #{job_id}: creating master zip {output_zip} ...")
     try:
         packed = write_output_zip(work_dir, output_zip, files)
     except Exception as e:
@@ -1863,11 +1967,12 @@ def process_zip_file(zip_path, index, total_inputs):
     )
     print(
         f"Completed job #{job_id}: {output_zip} "
-        f"({packed} mp3 file(s)); removed working files."
+        f"({packed} book zip(s), {total_audio} mp3 file(s)); removed working files."
     )
     notify_zip_job_completed(
-        job_id, os.path.basename(abs_zip), output_zip, packed,
-        completed_count, skipped_count, failed_count, time.time() - job_start
+        job_id, os.path.basename(abs_zip), output_zip, total_audio,
+        completed_count, skipped_count, failed_count, time.time() - job_start,
+        book_count=packed
     )
     return "completed"
 

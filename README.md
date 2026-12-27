@@ -14,7 +14,7 @@ python3 script.py
 
 Enter a `.txt` or `.zip` file name, or press Enter to process all files in the folder.
 
-Results are saved as zip archives in `voxy_output/` and temporary mp3 files are removed.
+Results are saved as zip archives in `voxy_output/` and temporary mp3 files are removed. For a `.zip` input, each book gets its own `.zip` inside the final master archive.
 
 Model, voice, and key settings can be changed in `db.json`.
 
