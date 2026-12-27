@@ -22,6 +22,7 @@ except ImportError:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SCRIPT_PATH = os.path.join(BASE_DIR, "script.py")
 CONFIG_PATH = os.path.join(BASE_DIR, "telegram.json")
+STATE_FILE_NAME = "bot_state.json"
 OUTPUT_ROOT_NAME = "voxy_output"
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
@@ -31,7 +32,8 @@ DOWNLOAD_BASE_URL = ""
 
 WELCOME_TEXT = (
     "👋 أرسل ملف .txt أو .zip وسأحوّله إلى صوت وأحفظ الناتج عندي.\n"
-    "📋 /queue أو /status لمتابعة قائمة الانتظار، /clear لمسح المنتظرين، /clean لحذف ملفات الإدخال والإخراج."
+    "📋 /queue أو /status لمتابعة قائمة الانتظار، /files للملفات الجاهزة، "
+    "/clear لمسح المنتظرين، /clean لحذف كل الملفات والسجل."
 )
 UNSUPPORTED_TEXT = "⚠️ أرسل ملف .txt أو .zip فقط."
 
@@ -255,6 +257,214 @@ def format_queued_message(file_name, size, position):
     return f"🕒 في الطابور (رقم {position}): {file_name} ({format_file_size(size)})"
 
 
+def now_text():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def state_path(base_dir=None):
+    return os.path.join(base_dir or BASE_DIR, STATE_FILE_NAME)
+
+
+def default_state():
+    return {"version": 1, "current": None, "queue": [], "files": {}}
+
+
+def load_state(base_dir=None):
+    """Read persistent bot state (current job, queue, completed files)."""
+    state = default_state()
+    try:
+        with open(state_path(base_dir), "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return state
+    if not isinstance(loaded, dict):
+        return state
+    if isinstance(loaded.get("current"), dict):
+        state["current"] = loaded["current"]
+    if isinstance(loaded.get("queue"), list):
+        state["queue"] = [item for item in loaded["queue"] if isinstance(item, dict)]
+    if isinstance(loaded.get("files"), dict):
+        state["files"] = loaded["files"]
+    return state
+
+
+def save_state(state, base_dir=None):
+    path = state_path(base_dir)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def clear_state(base_dir=None):
+    path = state_path(base_dir)
+    for target in (path, path + ".tmp"):
+        try:
+            if os.path.exists(target):
+                os.remove(target)
+        except OSError:
+            pass
+
+
+def serialize_runtime_item(item):
+    if not isinstance(item, dict):
+        return None
+    return {
+        "file_name": item.get("file_name", ""),
+        "size": item.get("upload_size", 0),
+        "chat_id": item.get("chat_id"),
+        "message_id": item.get("message_id"),
+        "started_at": item.get("started_at", ""),
+        "queued_at": item.get("queued_at", ""),
+    }
+
+
+def queue_runtime_items():
+    try:
+        queued_items = list(get_job_queue()._queue)
+    except AttributeError:
+        queued_items = []
+    return [item for item in queued_items if isinstance(item, dict)]
+
+
+def persist_runtime_state(file_record=None, base_dir=None):
+    """Write current/queue runtime snapshot into bot_state.json atomically."""
+    state = load_state(base_dir)
+    state["current"] = serialize_runtime_item(_current_job) if isinstance(_current_job, dict) else None
+    state["queue"] = [serialize_runtime_item(item) for item in queue_runtime_items()]
+    if file_record is not None:
+        file_name, record = file_record
+        files = state.setdefault("files", {})
+        if not isinstance(files, dict):
+            files = {}
+            state["files"] = files
+        files[file_name] = record
+    save_state(state, base_dir)
+    return state
+
+
+def make_file_record(file_name, success, output_zip, log="", base_dir=None, download_base_url=None):
+    base = base_dir or BASE_DIR
+    if download_base_url is None:
+        download_base_url = DOWNLOAD_BASE_URL or load_download_base_url()
+    if success:
+        try:
+            size = os.path.getsize(output_zip)
+        except OSError:
+            size = 0
+        return {
+            "file_name": file_name,
+            "status": "completed",
+            "output": display_output_path(output_zip, base),
+            "size": size,
+            "download_url": build_download_link(download_base_url, output_zip),
+            "error": "",
+            "updated_at": now_text(),
+        }
+    return {
+        "file_name": file_name,
+        "status": "failed",
+        "output": "",
+        "size": 0,
+        "download_url": "",
+        "error": short_error_reason(log),
+        "updated_at": now_text(),
+    }
+
+
+def load_pending_from_state(base_dir=None):
+    state = load_state(base_dir)
+    pending = []
+    current = state.get("current")
+    if isinstance(current, dict) and current.get("file_name"):
+        pending.append(dict(current))
+    for item in state.get("queue", []):
+        if isinstance(item, dict) and item.get("file_name"):
+            pending.append(dict(item))
+    return pending
+
+
+def list_available_files(base_dir=None, download_base_url=None):
+    """Completed outputs from state plus any zips already in voxy_output/."""
+    base = base_dir or BASE_DIR
+    if download_base_url is None:
+        download_base_url = DOWNLOAD_BASE_URL or load_download_base_url()
+    state = load_state(base)
+    files_state = state.get("files") if isinstance(state.get("files"), dict) else {}
+    entries = []
+    seen_paths = set()
+    for input_name in sorted(files_state):
+        rec = files_state.get(input_name)
+        if not isinstance(rec, dict) or rec.get("status") != "completed":
+            continue
+        rel = str(rec.get("output") or "").replace("\\", "/")
+        if not rel:
+            continue
+        abs_path = os.path.join(base, *rel.split("/"))
+        if not os.path.isfile(abs_path):
+            continue
+        try:
+            size = os.path.getsize(abs_path)
+        except OSError:
+            size = 0
+        url = build_download_link(download_base_url, abs_path)
+        entries.append({
+            "input": input_name,
+            "output": rel,
+            "size": size,
+            "download_url": url or rec.get("download_url", ""),
+            "local_only": not url,
+        })
+        seen_paths.add(os.path.abspath(abs_path))
+
+    output_dir = os.path.join(base, OUTPUT_ROOT_NAME)
+    if os.path.isdir(output_dir):
+        for root, _dirs, names in os.walk(output_dir):
+            for name in sorted(names):
+                if not name.lower().endswith(".zip"):
+                    continue
+                abs_path = os.path.join(root, name)
+                if not os.path.isfile(abs_path) or os.path.abspath(abs_path) in seen_paths:
+                    continue
+                try:
+                    size = os.path.getsize(abs_path)
+                except OSError:
+                    size = 0
+                rel = display_output_path(abs_path, base)
+                url = build_download_link(download_base_url, abs_path)
+                entries.append({
+                    "input": "",
+                    "output": rel,
+                    "size": size,
+                    "download_url": url,
+                    "local_only": not url,
+                })
+                seen_paths.add(os.path.abspath(abs_path))
+    return entries
+
+
+def build_files_message(base_dir=None, download_base_url=None):
+    entries = list_available_files(base_dir, download_base_url)
+    if not entries:
+        return "📂 لا توجد ملفات جاهزة للتحميل حالياً."
+    lines = ["📂 الملفات الجاهزة للتحميل:"]
+    for entry in entries:
+        name = os.path.basename(entry["output"])
+        lines.append(f"• {name} ({format_file_size(entry['size'])})")
+        if entry.get("download_url"):
+            lines.append(f"  🔗 {entry['download_url']}")
+        else:
+            lines.append(f"  📁 {entry['output']}")
+    return "\n".join(lines)
+
+
+def completed_files_count(base_dir=None):
+    entries = list_available_files(base_dir, download_base_url="")
+    return len(entries)
+
+
 def parse_command(text):
     """Return the lower-case /command (without @botname), or '' for plain text."""
     text = (text or "").strip()
@@ -298,7 +508,7 @@ def get_queue_snapshot():
     return current, pending
 
 
-def build_queue_status_message(current_file, pending_files):
+def build_queue_status_message(current_file, pending_files, files_count=None):
     lines = ["📋 حالة قائمة الانتظار:"]
     if current_file:
         lines.append(f"⏳ قيد المعالجة: {current_file}")
@@ -311,24 +521,31 @@ def build_queue_status_message(current_file, pending_files):
             lines.append(f"{pos}. {name}")
     elif current_file:
         lines.append("📭 في الانتظار: لا يوجد")
+    if files_count is not None:
+        lines.append(f"📁 ملفات جاهزة للتحميل: {files_count} — استخدم /files")
     return "\n".join(lines)
 
 
-def clear_pending_jobs():
-    """Remove all waiting jobs from the FIFO queue without touching the running job."""
+def drain_pending_jobs():
+    """Remove and return all waiting items without touching the running job."""
     queue = get_job_queue()
-    cleared = 0
+    cleared_items = []
     while True:
         try:
-            queue.get_nowait()
+            item = queue.get_nowait()
         except asyncio.QueueEmpty:
             break
-        cleared += 1
+        cleared_items.append(item)
         try:
             queue.task_done()
         except ValueError:
             pass
-    return cleared
+    return cleared_items
+
+
+def clear_pending_jobs():
+    """Remove all waiting jobs from the FIFO queue without touching the running job."""
+    return len(drain_pending_jobs())
 
 
 def is_bot_busy():
@@ -347,6 +564,7 @@ def enqueue_job(bot, chat_id, file_name, upload_size=0):
     global _worker_task, _current_job
     queue = get_job_queue()
     worker_active = _worker_task is not None and not _worker_task.done()
+    timestamp = now_text()
     item = {
         "bot": bot,
         "chat_id": chat_id,
@@ -355,6 +573,8 @@ def enqueue_job(bot, chat_id, file_name, upload_size=0):
         "message_id": None,
         "was_queued": worker_active,
         "ready": asyncio.Event(),
+        "queued_at": timestamp,
+        "started_at": "" if worker_active else timestamp,
     }
 
     if not worker_active:
@@ -382,13 +602,18 @@ async def queue_worker(first_item=None):
                 item = first_item
                 first_item = None
                 from_queue = False
+                if not item.get("started_at"):
+                    item["started_at"] = now_text()
+                persist_runtime_state()
             else:
                 try:
                     item = queue.get_nowait()
                 except asyncio.QueueEmpty:
                     return
                 _current_job = item
+                item["started_at"] = now_text()
                 from_queue = True
+                persist_runtime_state()
             try:
                 ready = item.get("ready")
                 if ready is not None:
@@ -412,6 +637,7 @@ async def queue_worker(first_item=None):
                         queue.task_done()
                     except ValueError:
                         pass
+                persist_runtime_state()
     finally:
         if _worker_task is asyncio.current_task():
             _worker_task = None
@@ -572,6 +798,8 @@ async def process_upload(item):
 
     success = was_successful(returncode, log, output_zip)
     summary = build_finished_summary(file_name, success, output_zip, elapsed, log)
+    record = make_file_record(file_name, success, output_zip, log)
+    persist_runtime_state(file_record=(file_name, record))
     edited = await edit_status_message(
         bot, chat_id, item.get("message_id"), summary
     )
@@ -617,7 +845,60 @@ def clean_inputs_and_outputs(base_dir=None):
                 path = os.path.join(root, name)
                 if os.path.isfile(path):
                     remove_file(path)
+    clear_state(base)
     return deleted, freed, failed
+
+
+async def send_status_message(bot, chat_id, text):
+    try:
+        sent = await bot.send_message(chat_id=chat_id, text=text)
+        return getattr(sent, "message_id", None)
+    except Exception as e:
+        print(f"Failed to send Telegram status message: {type(e).__name__}")
+        return None
+
+
+async def restore_pending_jobs(application):
+    """Reload persisted current+queued jobs on startup and resume them FIFO."""
+    pending = load_pending_from_state()
+    if not pending:
+        return
+    bot = application.bot
+    reset_queue_state()
+    restored = 0
+    for rec in pending:
+        file_name = sanitize_upload_name(rec.get("file_name", ""))
+        if not file_name:
+            continue
+        path = os.path.join(BASE_DIR, file_name)
+        if not os.path.isfile(path):
+            continue
+        chat_id = rec.get("chat_id")
+        if chat_id is None:
+            chat_id = ALLOWED_CHAT_ID
+        try:
+            upload_size = os.path.getsize(path)
+        except OSError:
+            upload_size = int(rec.get("size", 0) or 0)
+        worker_active, position, item = enqueue_job(
+            bot, chat_id, file_name, upload_size
+        )
+        if not worker_active:
+            text = format_processing_message(file_name, upload_size)
+        else:
+            text = format_queued_message(file_name, upload_size, restored + 1)
+        message_id = rec.get("message_id")
+        edited = False
+        if message_id is not None:
+            edited = await edit_status_message(bot, chat_id, message_id, text)
+        if not edited:
+            message_id = await send_status_message(bot, chat_id, text)
+        item["message_id"] = message_id
+        item["ready"].set()
+        restored += 1
+        persist_runtime_state()
+    if restored == 0:
+        persist_runtime_state()
 
 
 def is_allowed_update(update):
@@ -673,6 +954,7 @@ async def handle_document(message, context, document):
         sent = await message.reply_text(status_text)
         item["message_id"] = getattr(sent, "message_id", None)
     finally:
+        persist_runtime_state()
         # Always release the worker even if replying failed.
         item["ready"].set()
 
@@ -697,10 +979,36 @@ async def handle_message(update, context):
         await message.reply_text(WELCOME_TEXT)
     elif command in ("/queue", "/status"):
         current_file, pending_files = get_queue_snapshot()
-        await message.reply_text(build_queue_status_message(current_file, pending_files))
+        if not current_file and not pending_files:
+            state = load_state()
+            current_rec = state.get("current")
+            if isinstance(current_rec, dict):
+                current_file = current_rec.get("file_name")
+            pending_files = [
+                item.get("file_name", "")
+                for item in state.get("queue", [])
+                if isinstance(item, dict) and item.get("file_name")
+            ]
+        await message.reply_text(
+            build_queue_status_message(
+                current_file, pending_files, completed_files_count()
+            )
+        )
+    elif command == "/files":
+        await message.reply_text(build_files_message())
     elif command == "/clear":
         current_file, _ = get_queue_snapshot()
-        cleared = clear_pending_jobs()
+        cleared_items = drain_pending_jobs()
+        cleared = len(cleared_items)
+        for item in cleared_items:
+            if isinstance(item, dict) and item.get("message_id") is not None:
+                await edit_status_message(
+                    item.get("bot") or context.bot,
+                    item.get("chat_id"),
+                    item.get("message_id"),
+                    f"🗑️ تم إلغاء الانتظار: {item.get('file_name', '')}",
+                )
+        persist_runtime_state()
         if cleared:
             reply = f"🧹 تم مسح {cleared} ملف من قائمة الانتظار."
         else:
@@ -720,6 +1028,7 @@ async def handle_message(update, context):
             reply = f"🧹 تم حذف {deleted} ملف وتحرير {format_file_size(freed)} من المساحة."
         else:
             reply = "🧹 لا توجد ملفات .txt أو .zip للحذف."
+        reply += "\n🗂️ تم مسح سجل الملفات وحالة الطابور."
         if failed:
             reply += f"\n⚠️ فشل حذف {failed} ملف."
         await message.reply_text(reply)
@@ -742,7 +1051,10 @@ def main():
         return 1
     DOWNLOAD_BASE_URL = load_download_base_url()
 
-    application = Application.builder().token(BOT_TOKEN).build()
+    async def post_init(app):
+        await restore_pending_jobs(app)
+
+    application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     application.add_handler(MessageHandler(filters.ALL, handle_message))
     print("voxy Telegram bot started. Waiting for .txt or .zip files...")
     application.run_polling()
