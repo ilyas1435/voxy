@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta
@@ -311,6 +312,7 @@ def clear_state(base_dir=None):
 def serialize_runtime_item(item):
     if not isinstance(item, dict):
         return None
+    progress = item.get("progress")
     return {
         "file_name": item.get("file_name", ""),
         "size": item.get("upload_size", 0),
@@ -318,7 +320,71 @@ def serialize_runtime_item(item):
         "message_id": item.get("message_id"),
         "started_at": item.get("started_at", ""),
         "queued_at": item.get("queued_at", ""),
+        "progress": dict(progress) if isinstance(progress, dict) else None,
     }
+
+
+PROCESSING_CHUNKS_RE = re.compile(
+    r"^\[(\d+)/(\d+)\]\s+Processing\s+(.+?)\s+\((\d+)\s+chunk\(s\)"
+)
+CHUNK_SAVED_RE = re.compile(r"(?:Saved chunk|Chunk)\s+(\d+)/(\d+)")
+
+
+def update_progress_from_line(progress, line):
+    """Parse one script.py output line into an updated progress dict (or None)."""
+    text = (line or "").strip()
+    if not text:
+        return None
+    match = PROCESSING_CHUNKS_RE.match(text)
+    if match:
+        book_index, book_total, book_name, total = match.groups()
+        return {
+            "book_index": int(book_index),
+            "book_total": int(book_total),
+            "book_name": os.path.basename(book_name),
+            "done": 0,
+            "total": int(total),
+            "updated_at": now_text(),
+        }
+    match = CHUNK_SAVED_RE.search(text)
+    if match:
+        done, total = (int(match.group(1)), int(match.group(2)))
+        updated = dict(progress) if isinstance(progress, dict) else {}
+        updated.update({
+            "done": done,
+            "total": total,
+            "updated_at": now_text(),
+        })
+        return updated
+    return None
+
+
+def format_progress_text(progress):
+    if not isinstance(progress, dict):
+        return None
+    try:
+        done = int(progress.get("done", 0))
+        total = int(progress.get("total", 0))
+    except (TypeError, ValueError):
+        return None
+    if total <= 0:
+        return None
+    done = max(0, min(done, total))
+    percent = int(done * 100 / total)
+    lines = []
+    try:
+        book_index = int(progress.get("book_index", 1))
+        book_total = int(progress.get("book_total", 1))
+    except (TypeError, ValueError):
+        book_index, book_total = 1, 1
+    if book_total > 1:
+        book_name = progress.get("book_name") or ""
+        prefix = f"📚 الكتاب {book_index}/{book_total}"
+        if book_name:
+            prefix += f": {book_name}"
+        lines.append(prefix)
+    lines.append(f"📊 التقدم: {done}/{total} جزء ({percent}%)")
+    return "\n".join(lines)
 
 
 def queue_runtime_items():
@@ -508,10 +574,14 @@ def get_queue_snapshot():
     return current, pending
 
 
-def build_queue_status_message(current_file, pending_files, files_count=None):
+def build_queue_status_message(current_file, pending_files, files_count=None,
+                               current_progress=None):
     lines = ["📋 حالة قائمة الانتظار:"]
     if current_file:
         lines.append(f"⏳ قيد المعالجة: {current_file}")
+        progress_text = format_progress_text(current_progress)
+        if progress_text:
+            lines.append(progress_text)
     else:
         lines.append("✅ لا توجد ملفات قيد المعالجة حالياً.")
     if pending_files:
@@ -723,10 +793,11 @@ def get_processing_lock():
     return _processing_lock
 
 
-async def run_script_for_file(file_name):
-    """Run script.py asynchronously, passing the filename to its input() prompt."""
+async def run_script_for_file(file_name, on_line=None):
+    """Run script.py asynchronously, streaming its output lines to on_line."""
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
+        "-u",
         "-c",
         SCRIPT_WRAPPER,
         SCRIPT_PATH,
@@ -735,13 +806,36 @@ async def run_script_for_file(file_name):
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
     )
+    collected = []
     try:
-        stdout, _ = await proc.communicate((file_name + "\n").encode("utf-8"))
+        if proc.stdin is not None:
+            try:
+                proc.stdin.write((file_name + "\n").encode("utf-8"))
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            line = raw.decode("utf-8", errors="replace")
+            collected.append(line)
+            if on_line is not None:
+                try:
+                    on_line(line)
+                except Exception:
+                    pass
+        returncode = await proc.wait()
     except Exception:
         proc.kill()
         await proc.wait()
         raise
-    return proc.returncode, stdout.decode("utf-8", errors="replace")
+    return returncode, "".join(collected)
 
 
 async def send_summary(bot, chat_id, text):
@@ -785,8 +879,26 @@ async def process_upload(item):
     file_name = item["file_name"]
     output_zip = output_zip_path(file_name)
     started = time.monotonic()
+
+    def on_progress_line(line):
+        previous = item.get("progress")
+        updated = update_progress_from_line(previous, line)
+        if updated is None:
+            return
+        comparable = {k: v for k, v in updated.items() if k != "updated_at"}
+        old_comparable = (
+            {k: v for k, v in previous.items() if k != "updated_at"}
+            if isinstance(previous, dict) else None
+        )
+        if comparable == old_comparable:
+            return
+        item["progress"] = updated
+        persist_runtime_state()
+
     try:
-        returncode, log = await run_script_for_file(file_name)
+        returncode, log = await run_script_for_file(
+            file_name, on_line=on_progress_line
+        )
     except Exception as e:
         returncode = None
         log = f"Could not start script.py: {type(e).__name__}: {e}"
@@ -893,6 +1005,8 @@ async def restore_pending_jobs(application):
             edited = await edit_status_message(bot, chat_id, message_id, text)
         if not edited:
             message_id = await send_status_message(bot, chat_id, text)
+        if isinstance(rec.get("progress"), dict):
+            item["progress"] = dict(rec["progress"])
         item["message_id"] = message_id
         item["ready"].set()
         restored += 1
@@ -979,11 +1093,15 @@ async def handle_message(update, context):
         await message.reply_text(WELCOME_TEXT)
     elif command in ("/queue", "/status"):
         current_file, pending_files = get_queue_snapshot()
+        current_progress = None
+        if isinstance(_current_job, dict):
+            current_progress = _current_job.get("progress")
         if not current_file and not pending_files:
             state = load_state()
             current_rec = state.get("current")
             if isinstance(current_rec, dict):
                 current_file = current_rec.get("file_name")
+                current_progress = current_rec.get("progress")
             pending_files = [
                 item.get("file_name", "")
                 for item in state.get("queue", [])
@@ -991,7 +1109,8 @@ async def handle_message(update, context):
             ]
         await message.reply_text(
             build_queue_status_message(
-                current_file, pending_files, completed_files_count()
+                current_file, pending_files, completed_files_count(),
+                current_progress
             )
         )
     elif command == "/files":
