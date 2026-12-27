@@ -16,7 +16,7 @@ Enter a `.txt` or `.zip` file name, or press Enter to process all files in the f
 
 Results are saved as zip archives in `voxy_output/` and temporary mp3 files are removed. For a `.zip` input, each book gets its own `.zip` inside the final master archive, which has the same name as the input zip.
 
-Model, voice, and key settings can be changed in `db.json`.
+Model, voice, and key settings can be changed in `db.json`. Keys whose prepayment credits are depleted (HTTP 402) are marked temporarily exhausted and automatically rotated out until the next daily reset.
 
 Optional Telegram notifications: copy `telegram.example.json` to `telegram.json` and add your `bot_token` and `chat_id`. If missing, notifications are skipped silently.
 

@@ -1186,6 +1186,17 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
             stop_everything = True
             return False
 
+        if response.status_code == 402:
+            print(
+                f"   Key #{current_key_index + 1} prepayment credits depleted "
+                f"(status 402); marking it exhausted and switching key."
+            )
+            mark_key_exhausted(key)
+            if switch_api_key():
+                continue
+            stop_everything = True
+            return False
+
         if response.status_code in (500, 502, 503, 504):
             print(f"   Server overloaded ({response.status_code}). Waiting 15 seconds...")
             time.sleep(15)
