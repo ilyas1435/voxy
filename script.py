@@ -17,6 +17,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 API_KEYS_FILE = os.path.join(BASE_DIR, "api_keys.json")
 DB_FILE = os.path.join(BASE_DIR, "db.json")
 JOBS_FILE = os.path.join(BASE_DIR, "jobs.json")
+TELEGRAM_FILE = os.path.join(BASE_DIR, "telegram.json")
 
 WORK_ROOT_NAME = "voxy_work"
 OUTPUT_ROOT_NAME = "voxy_output"
@@ -74,6 +75,183 @@ def next_pacific_midnight_epoch(now_ts=None):
 
 def now_str():
     return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def format_elapsed_time(seconds):
+    try:
+        total = int(max(0.0, float(seconds)))
+    except (TypeError, ValueError):
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}h {minutes:02d}m {secs:02d}s"
+    if minutes:
+        return f"{minutes}m {secs:02d}s"
+    return f"{secs}s"
+
+
+# ---------------------------------------------------------------------------
+# Optional Telegram notifications (telegram.json next to the script).
+# Missing/empty config or send failures never stop the main work.
+# ---------------------------------------------------------------------------
+def display_path(path):
+    if not path:
+        return ""
+    try:
+        rel = os.path.relpath(path, os.getcwd())
+    except ValueError:
+        return path
+    if rel == "." or rel == ".." or rel.startswith(".." + os.sep):
+        return path
+    return rel.replace(os.sep, "/")
+
+
+def load_telegram_config():
+    if not os.path.isfile(TELEGRAM_FILE):
+        return None
+    try:
+        with open(TELEGRAM_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError) as e:
+        print(f"Warning: could not read {TELEGRAM_FILE} ({e}); Telegram notifications skipped.")
+        return None
+    if not isinstance(data, dict) or data.get("enabled", True) is False:
+        return None
+    token = data.get("bot_token")
+    chat_id = data.get("chat_id", "")
+    if not isinstance(token, str) or not token.strip():
+        return None
+    if isinstance(chat_id, (int, float)):
+        chat_id = str(int(chat_id))
+    if not isinstance(chat_id, str):
+        chat_id = ""
+    return {"bot_token": token.strip(), "chat_id": chat_id.strip()}
+
+
+def save_telegram_chat_id(chat_id):
+    try:
+        with open(TELEGRAM_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return False
+        data["chat_id"] = str(chat_id)
+        tmp_path = TELEGRAM_FILE + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, TELEGRAM_FILE)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def discover_telegram_chat_id(token):
+    """Find a chat id from recent bot updates (user must have messaged the bot)."""
+    try:
+        url = f"https://api.telegram.org/bot{token}/getUpdates"
+        response = requests.get(url, timeout=8)
+        if response.status_code != 200:
+            return ""
+        data = response.json()
+        if not isinstance(data, dict) or not data.get("ok"):
+            return ""
+        for update in reversed(data.get("result") or []):
+            if not isinstance(update, dict):
+                continue
+            msg = (
+                update.get("message")
+                or update.get("edited_message")
+                or update.get("channel_post")
+                or update.get("my_chat_member")
+                or {}
+            )
+            chat = msg.get("chat") if isinstance(msg, dict) else None
+            if isinstance(chat, dict) and chat.get("id") is not None:
+                return str(chat["id"])
+    except Exception:
+        return ""
+    return ""
+
+
+def prepare_telegram_config():
+    cfg = load_telegram_config()
+    if not cfg or cfg.get("chat_id"):
+        return cfg
+    chat_id = discover_telegram_chat_id(cfg["bot_token"])
+    if chat_id:
+        save_telegram_chat_id(chat_id)
+        cfg["chat_id"] = chat_id
+    return cfg
+
+
+def send_telegram_message(text):
+    cfg = load_telegram_config()
+    if not cfg or not cfg.get("chat_id"):
+        return False
+    token = cfg["bot_token"]
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    payload = {"chat_id": cfg["chat_id"], "text": text}
+    try:
+        response = requests.post(url, json=payload, timeout=15)
+        try:
+            data = response.json()
+            ok = isinstance(data, dict) and bool(data.get("ok"))
+        except ValueError:
+            ok = 200 <= response.status_code < 300
+        if not ok:
+            print(f"Warning: Telegram notification failed (status {response.status_code}); continuing.")
+            return False
+        return True
+    except Exception:
+        # Do not print the exception: it may contain the bot token in the URL.
+        print("Warning: Telegram notification failed (network error); continuing.")
+        return False
+
+
+def notify_standalone_completed(base_name, output_zip, audio_count, elapsed_seconds):
+    text = (
+        "✅ تم الانتهاء من الملف\n"
+        f"📄 الملف: {base_name}.txt\n"
+        f"🎧 عدد الملفات الصوتية: {audio_count}\n"
+        f"📦 الناتج: {display_path(output_zip)}\n"
+        f"⏱️ وقت المعالجة: {format_elapsed_time(elapsed_seconds)}\n"
+        f"🕒 وقت الانتهاء: {now_str()}"
+    )
+    send_telegram_message(text)
+
+
+def notify_zip_file_completed(job_id, zip_name, rel_txt, audio_count, elapsed_seconds):
+    text = (
+        "✅ تم الانتهاء من الملف\n"
+        f"📄 الملف: {rel_txt}\n"
+        f"🗂️ المهمة: #{job_id} ({zip_name})\n"
+        f"🎧 عدد الملفات الصوتية: {audio_count}\n"
+        f"⏱️ وقت المعالجة: {format_elapsed_time(elapsed_seconds)}\n"
+        f"🕒 وقت الانتهاء: {now_str()}"
+    )
+    send_telegram_message(text)
+
+
+def notify_zip_job_completed(
+    job_id, zip_name, output_zip, packed_mp3s,
+    completed_count, skipped_count, failed_count, elapsed_seconds
+):
+    text = (
+        "🎉 تم الانتهاء من المهمة\n"
+        f"🆔 رقم المهمة: #{job_id}\n"
+        f"🗂️ الأرشيف: {zip_name}\n"
+        f"✅ ملفات مكتملة: {completed_count} | ⏭️ فارغة: {skipped_count} | ❌ فاشلة: {failed_count}\n"
+        f"🎧 إجمالي الملفات الصوتية: {packed_mp3s}\n"
+        f"📦 الناتج: {display_path(output_zip)}\n"
+        f"⏱️ مدة التنفيذ: {format_elapsed_time(elapsed_seconds)}\n"
+        f"🕒 وقت الانتهاء: {now_str()}"
+    )
+    send_telegram_message(text)
 
 
 def key_fingerprint(key):
@@ -1054,6 +1232,7 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
 
 
 def process_txt_file(txt_file, index, total_files, package_output=True):
+    file_start = time.time()
     base_path = os.path.splitext(txt_file)[0]
     base_name = os.path.basename(base_path)
     temp_dir = os.path.join(os.path.dirname(txt_file), f"temp_{base_name}")
@@ -1080,14 +1259,16 @@ def process_txt_file(txt_file, index, total_files, package_output=True):
         if converted:
             if not package_output:
                 return "completed"
+            mp3_files = discover_output_mp3s(base_path)
             try:
-                output_zip = package_output_mp3s(
-                    base_path, discover_output_mp3s(base_path)
-                )
+                output_zip = package_output_mp3s(base_path, mp3_files)
             except Exception as e:
                 print(f"   Failed to package existing mp3 files for {txt_file}: {e}")
                 return "failed"
             print(f"Completed {base_name}: {output_zip}")
+            notify_standalone_completed(
+                base_name, output_zip, len(mp3_files), time.time() - file_start
+            )
             return "completed"
         if package_output:
             existing_mp3s = discover_output_mp3s(base_path)
@@ -1104,6 +1285,9 @@ def process_txt_file(txt_file, index, total_files, package_output=True):
                     except OSError:
                         pass
                 print(f"Completed {base_name}: {output_zip}")
+                notify_standalone_completed(
+                    base_name, output_zip, len(existing_mp3s), time.time() - file_start
+                )
                 return "completed"
 
     # 3) Read text and split at sentence boundaries
@@ -1204,6 +1388,9 @@ def process_txt_file(txt_file, index, total_files, package_output=True):
             return "failed"
         shutil.rmtree(temp_dir)
         print(f"Completed {base_name}: {output_zip}")
+        notify_standalone_completed(
+            base_name, output_zip, len(output_mp3s), time.time() - file_start
+        )
         return "completed"
 
     shutil.rmtree(temp_dir)
@@ -1388,6 +1575,7 @@ def write_output_zip(work_dir, output_zip, files):
 def process_zip_file(zip_path, index, total_inputs):
     """Run one zip job: extract txts, convert all, zip mp3s, delete working files."""
     global JOBS
+    job_start = time.time()
     progress_tag = f"[{index}/{total_inputs}]"
     if not JOBS or "jobs" not in JOBS:
         JOBS = load_jobs()
@@ -1561,7 +1749,9 @@ def process_zip_file(zip_path, index, total_inputs):
 
         abs_txt = os.path.join(work_dir, *rel.split("/"))
         print(f"Job #{job_id}: file {f_idx}/{len(txt_files)} -> {rel}")
+        file_start = time.time()
         result = process_txt_file(abs_txt, f_idx, len(txt_files), package_output=False)
+        file_elapsed = time.time() - file_start
         base_path = os.path.splitext(abs_txt)[0]
 
         if result == "completed":
@@ -1571,6 +1761,9 @@ def process_zip_file(zip_path, index, total_inputs):
             ]
             entry["status"] = "completed"
             entry["outputs"] = sorted(outs)
+            notify_zip_file_completed(
+                job_id, os.path.basename(abs_zip), rel, len(entry["outputs"]), file_elapsed
+            )
         elif result == "empty":
             entry["status"] = "empty"
             entry["outputs"] = []
@@ -1671,6 +1864,10 @@ def process_zip_file(zip_path, index, total_inputs):
     print(
         f"Completed job #{job_id}: {output_zip} "
         f"({packed} mp3 file(s)); removed working files."
+    )
+    notify_zip_job_completed(
+        job_id, os.path.basename(abs_zip), output_zip, packed,
+        completed_count, skipped_count, failed_count, time.time() - job_start
     )
     return "completed"
 
@@ -1777,10 +1974,11 @@ def summarize_key_status():
     }
 
 
-def print_final_summary(txt_completed=0, txt_skipped=0, txt_incomplete=0):
+def print_final_summary(txt_completed=0, txt_skipped=0, txt_incomplete=0, elapsed_seconds=0.0):
     jobs_completed, jobs_incomplete, jobs_total = summarize_jobs_status()
     keys = summarize_key_status()
     print("\nSummary:")
+    print(f"  Elapsed time: {format_elapsed_time(elapsed_seconds)}")
     print(
         f"  Zip jobs: {jobs_completed} completed, {jobs_incomplete} remaining/incomplete "
         f"(total {jobs_total})"
@@ -1798,6 +1996,7 @@ def print_final_summary(txt_completed=0, txt_skipped=0, txt_incomplete=0):
 
 def main():
     global current_key_index, stop_everything, API_KEYS, DB, JOBS
+    run_start = time.time()
     current_key_index = 0
     stop_everything = False
 
@@ -1816,6 +2015,7 @@ def main():
         get_key_record(DB, key)
     save_db()
     JOBS = load_jobs()
+    prepare_telegram_config()
 
     # Do not wait at startup: there may be no pending work, and completed tasks
     # must let the script exit immediately. Waiting happens only if a chunk needs a key.
@@ -1834,13 +2034,13 @@ def main():
     input_files = select_input_files()
     if input_files is None:
         print("Error: file not found or unsupported type (use .txt or .zip).")
-        print_final_summary()
+        print_final_summary(elapsed_seconds=time.time() - run_start)
         return
 
     pending_jobs = find_resumable_jobs()
     if not input_files and not pending_jobs:
         print("Error: no txt or zip files found in this folder and no pending jobs to resume.")
-        print_final_summary()
+        print_final_summary(elapsed_seconds=time.time() - run_start)
         return
 
     total_files = len(pending_jobs) + len(input_files)
@@ -1882,7 +2082,9 @@ def main():
                 txt_incomplete += 1
 
     txt_incomplete += max(0, selected_txt_total - txt_processed)
-    print_final_summary(txt_completed, txt_skipped, txt_incomplete)
+    print_final_summary(
+        txt_completed, txt_skipped, txt_incomplete, elapsed_seconds=time.time() - run_start
+    )
     print("\nDone.")
 
 

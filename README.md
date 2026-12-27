@@ -17,3 +17,5 @@ Enter a `.txt` or `.zip` file name, or press Enter to process all files in the f
 Results are saved as zip archives in `voxy_output/` and temporary mp3 files are removed.
 
 Model, voice, and key settings can be changed in `db.json`.
+
+Optional Telegram notifications: copy `telegram.example.json` to `telegram.json` and add your `bot_token` and `chat_id`. If missing, notifications are skipped silently.
