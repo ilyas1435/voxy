@@ -922,9 +922,16 @@ async def edit_status_message(bot, chat_id, message_id, text):
             )
             return True
         except Exception as e:
+            if type(e).__name__ == "BadRequest" and "message is not modified" in str(e).lower():
+                return True
             print(f"Failed to edit Telegram message: {type(e).__name__}")
             return False
     except Exception as e:
+        # Telegram returns BadRequest "message is not modified" when the text is
+        # already identical (common after restoring jobs on restart). Treat it
+        # as success so we do not send duplicate status messages.
+        if type(e).__name__ == "BadRequest" and "message is not modified" in str(e).lower():
+            return True
         print(f"Failed to edit Telegram message: {type(e).__name__}")
         return False
 
