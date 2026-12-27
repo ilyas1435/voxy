@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
@@ -153,6 +153,49 @@ def format_elapsed_time(seconds):
     if minutes:
         return f"{minutes}m {secs:02d}s"
     return f"{secs}s"
+
+
+def format_remaining_time(seconds):
+    try:
+        total = int(max(0.0, float(seconds)))
+    except (TypeError, ValueError):
+        total = 0
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}س {minutes}د"
+    if minutes:
+        return f"{minutes}د"
+    return f"{secs}ث"
+
+
+def load_key_wait_info(base_dir=None, now_ts=None):
+    """Return active key-wait info from db.json, or None when not waiting."""
+    base = base_dir or BASE_DIR
+    db_path = os.path.join(base, "db.json")
+    try:
+        with open(db_path, "r", encoding="utf-8") as f:
+            db = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+    state = db.get("state") if isinstance(db, dict) else None
+    if not isinstance(state, dict):
+        return None
+    try:
+        started = float(state.get("wait_started_epoch") or 0)
+        reset_at = float(state.get("next_key_reset_at") or 0)
+    except (TypeError, ValueError):
+        return None
+    now = time.time() if now_ts is None else float(now_ts)
+    if started <= 0 or reset_at <= now:
+        return None
+    reset_dt = datetime.fromtimestamp(reset_at, timezone.utc)
+    return {
+        "reset_at": reset_at,
+        "reset_text": reset_dt.strftime("%Y-%m-%d %H:%M UTC"),
+        "remaining_seconds": reset_at - now,
+        "remaining_text": format_remaining_time(reset_at - now),
+    }
 
 
 def pacific_today(now_ts=None):
@@ -350,6 +393,13 @@ def update_progress_from_line(progress, line):
     if match:
         done, total = (int(match.group(1)), int(match.group(2)))
         updated = dict(progress) if isinstance(progress, dict) else {}
+        # Existing chunk lines are replayed on resume; keep progress monotonic
+        # for the same book so /status never appears to move backwards.
+        if isinstance(progress, dict) and progress.get("total") == total:
+            try:
+                done = max(done, int(progress.get("done", 0)))
+            except (TypeError, ValueError):
+                pass
         updated.update({
             "done": done,
             "total": total,
@@ -575,13 +625,20 @@ def get_queue_snapshot():
 
 
 def build_queue_status_message(current_file, pending_files, files_count=None,
-                               current_progress=None):
+                               current_progress=None, wait_info=None):
     lines = ["📋 حالة قائمة الانتظار:"]
     if current_file:
         lines.append(f"⏳ قيد المعالجة: {current_file}")
         progress_text = format_progress_text(current_progress)
         if progress_text:
             lines.append(progress_text)
+        if isinstance(wait_info, dict) and wait_info.get("reset_text"):
+            lines.append("⏸️ متوقف مؤقتًا: لا توجد مفاتيح متاحة حاليًا")
+            lines.append(
+                f"🔄 موعد تجديد المفاتيح: {wait_info['reset_text']} "
+                f"(متبقي {wait_info.get('remaining_text', '')})"
+            )
+            lines.append("▶️ سيستأنف تلقائيًا بعد التجديد.")
     else:
         lines.append("✅ لا توجد ملفات قيد المعالجة حالياً.")
     if pending_files:
@@ -1107,10 +1164,11 @@ async def handle_message(update, context):
                 for item in state.get("queue", [])
                 if isinstance(item, dict) and item.get("file_name")
             ]
+        wait_info = load_key_wait_info() if current_file else None
         await message.reply_text(
             build_queue_status_message(
                 current_file, pending_files, completed_files_count(),
-                current_progress
+                current_progress, wait_info
             )
         )
     elif command == "/files":
