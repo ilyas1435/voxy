@@ -216,12 +216,8 @@ def send_telegram_message(text):
 
 def notify_standalone_completed(base_name, output_zip, audio_count, elapsed_seconds):
     text = (
-        "✅ تم الانتهاء من الملف\n"
-        f"📄 الملف: {base_name}.txt\n"
-        f"🎧 عدد الملفات الصوتية: {audio_count}\n"
-        f"📦 الناتج: {display_path(output_zip)}\n"
-        f"⏱️ وقت المعالجة: {format_elapsed_time(elapsed_seconds)}\n"
-        f"🕒 وقت الانتهاء: {now_str()}"
+        f"✅ تم الانتهاء من: {base_name}.txt\n"
+        f"📦 {display_path(output_zip)} | ⏱️ {format_elapsed_time(elapsed_seconds)}"
     )
     send_telegram_message(text)
 
@@ -229,19 +225,12 @@ def notify_standalone_completed(base_name, output_zip, audio_count, elapsed_seco
 def notify_zip_file_completed(
     job_id, zip_name, rel_txt, audio_count, elapsed_seconds, book_zip=None
 ):
-    lines = [
-        "✅ تم الانتهاء من الملف",
-        f"📄 الملف: {rel_txt}",
-        f"🗂️ المهمة: #{job_id} ({zip_name})",
-    ]
-    if book_zip:
-        lines.append(f"📚 أرشيف الكتاب: {book_zip}")
-    lines.extend([
-        f"🎧 عدد الملفات الصوتية: {audio_count}",
-        f"⏱️ وقت المعالجة: {format_elapsed_time(elapsed_seconds)}",
-        f"🕒 وقت الانتهاء: {now_str()}",
-    ])
-    send_telegram_message("\n".join(lines))
+    result = book_zip or f"#{job_id} ({zip_name})"
+    text = (
+        f"✅ تم: {rel_txt}\n"
+        f"📚 {result} | ⏱️ {format_elapsed_time(elapsed_seconds)}"
+    )
+    send_telegram_message(text)
 
 
 def notify_zip_job_completed(
@@ -249,21 +238,12 @@ def notify_zip_job_completed(
     completed_count, skipped_count, failed_count, elapsed_seconds,
     book_count=None
 ):
-    lines = [
-        "🎉 تم الانتهاء من المهمة",
-        f"🆔 رقم المهمة: #{job_id}",
-        f"🗂️ الأرشيف: {zip_name}",
-        f"✅ ملفات مكتملة: {completed_count} | ⏭️ فارغة: {skipped_count} | ❌ فاشلة: {failed_count}",
-    ]
-    if book_count is not None:
-        lines.append(f"📚 عدد ملفات الكتب المضغوطة: {book_count}")
-    lines.extend([
-        f"🎧 إجمالي الملفات الصوتية: {packed_mp3s}",
-        f"📦 الناتج: {display_path(output_zip)}",
-        f"⏱️ مدة التنفيذ: {format_elapsed_time(elapsed_seconds)}",
-        f"🕒 وقت الانتهاء: {now_str()}",
-    ])
-    send_telegram_message("\n".join(lines))
+    books = f" | 📚 {book_count} كتاب" if book_count is not None else ""
+    text = (
+        f"🎉 اكتملت المهمة #{job_id}: {zip_name}\n"
+        f"📦 {display_path(output_zip)}{books} | ⏱️ {format_elapsed_time(elapsed_seconds)}"
+    )
+    send_telegram_message(text)
 
 
 def key_fingerprint(key):
@@ -1716,7 +1696,7 @@ def process_zip_file(zip_path, index, total_inputs):
         jobs_data["next_id"] = job_id + 1
         work_dir = os.path.join(os.getcwd(), WORK_ROOT_NAME, f"job_{job_id}")
         output_zip = os.path.join(
-            os.getcwd(), OUTPUT_ROOT_NAME, f"{stem}_mp3_{job_id}.zip"
+            os.getcwd(), OUTPUT_ROOT_NAME, f"{stem}.zip"
         )
         job = {
             "id": job_id,
@@ -1760,7 +1740,7 @@ def process_zip_file(zip_path, index, total_inputs):
             txt_files = extract_txts_from_zip(abs_zip, work_dir)
             files = {rel: {"status": "pending", "outputs": []} for rel in txt_files}
             output_zip = job.get("output_zip") or os.path.join(
-                os.getcwd(), OUTPUT_ROOT_NAME, f"{stem}_mp3_{job_id}.zip"
+                os.getcwd(), OUTPUT_ROOT_NAME, f"{stem}.zip"
             )
             job["files"] = files
             job["txt_files"] = txt_files
@@ -1926,7 +1906,7 @@ def process_zip_file(zip_path, index, total_inputs):
         return "failed"
 
     output_zip = job.get("output_zip") or os.path.join(
-        os.getcwd(), OUTPUT_ROOT_NAME, f"{stem}_mp3_{job_id}.zip"
+        os.getcwd(), OUTPUT_ROOT_NAME, f"{stem}.zip"
     )
     total_audio = sum(
         int(entry.get("audio_count", 0) or 0)
