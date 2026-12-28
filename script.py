@@ -30,6 +30,14 @@ MP3_BITRATE = "32k"                 # MP3 quality
 MIN_TAIL_SECONDS = 5 * 60           # merge last group with previous if shorter than this
 SENTENCE_ENDINGS = ".!?؟…"
 
+# Transient server errors (5xx/network) are retried with exponential backoff
+# independently of key rotation. Key errors reset this budget; a chunk gives up
+# only after this continuous transient failure window or safety failure cap.
+TRANSIENT_RETRY_MAX_SECONDS = 30 * 60
+TRANSIENT_MAX_FAILURES = 20
+TRANSIENT_BACKOFF_START_SECONDS = 15
+TRANSIENT_BACKOFF_MAX_SECONDS = 120
+
 DEFAULT_SETTINGS = {
     # Model and voice can be changed in db.json without editing this script.
     "model": "gemini-3.8-flash-tts",
@@ -1135,16 +1143,61 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
         }
     }
 
-    max_retries = 5
-    attempt = 1
     empty_audio_failures = 0
+    request_failures = 0
+    unexpected_failures = 0
+    transient_failures = 0
+    transient_started = None
+    transient_backoff = TRANSIENT_BACKOFF_START_SECONDS
+    max_retries = 5
 
-    while attempt <= max_retries:
+    def reset_transient_budget():
+        nonlocal transient_failures, transient_started, transient_backoff
+        transient_failures = 0
+        transient_started = None
+        transient_backoff = TRANSIENT_BACKOFF_START_SECONDS
+
+    def handle_transient_failure(label):
+        """Sleep with exponential backoff; return False once budget is spent."""
+        nonlocal transient_failures, transient_started, transient_backoff
+        transient_failures += 1
+        now = time.time()
+        if transient_started is None:
+            transient_started = now
+        elapsed = max(0.0, now - transient_started)
+        if (
+            transient_failures >= TRANSIENT_MAX_FAILURES
+            or elapsed >= TRANSIENT_RETRY_MAX_SECONDS
+        ):
+            print(
+                f"   Giving up on chunk {c_idx}/{total_chunks} after "
+                f"{transient_failures} transient failure(s) over {elapsed:.0f}s "
+                f"(last error: {label})."
+            )
+            return False
+        remaining = max(0.0, TRANSIENT_RETRY_MAX_SECONDS - elapsed)
+        wait_seconds = min(
+            transient_backoff, TRANSIENT_BACKOFF_MAX_SECONDS, remaining
+        )
+        print(
+            f"   {label}. Retrying in {wait_seconds:.0f}s "
+            f"(transient attempt {transient_failures}/{TRANSIENT_MAX_FAILURES}, "
+            f"elapsed {elapsed:.0f}s)..."
+        )
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+            transient_backoff = min(
+                transient_backoff * 2, TRANSIENT_BACKOFF_MAX_SECONDS
+            )
+        return True
+
+    while True:
         key = API_KEYS[current_key_index]
         if not is_key_available(key):
             if not switch_api_key():
                 stop_everything = True
                 return False
+            reset_transient_budget()
             continue
 
         print(f"   Converting chunk {c_idx}/{total_chunks} (key #{current_key_index + 1})...")
@@ -1152,9 +1205,8 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
         try:
             response = requests.post(get_url(), json=payload, timeout=300)
         except requests.exceptions.RequestException as e:
-            print(f"   Connection error: {str(e)[:60]}. Waiting 10 seconds...")
-            time.sleep(10)
-            attempt += 1
+            if not handle_transient_failure(f"Connection error: {str(e)[:60]}"):
+                return False
             continue
 
         if response.status_code == 429:
@@ -1168,6 +1220,7 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
                     f"   Key #{current_key_index + 1} rate-limited (status 429); "
                     f"cooling down for {seconds:.0f}s."
                 )
+            reset_transient_budget()
             if switch_api_key():
                 continue
             stop_everything = True
@@ -1181,6 +1234,7 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
                 f"(status {response.status_code}); disabling it."
             )
             mark_key_invalid(key)
+            reset_transient_budget()
             if switch_api_key():
                 continue
             stop_everything = True
@@ -1192,28 +1246,46 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
                 f"(status 402); marking it exhausted and switching key."
             )
             mark_key_exhausted(key)
+            reset_transient_budget()
             if switch_api_key():
                 continue
             stop_everything = True
             return False
 
-        if response.status_code in (500, 502, 503, 504):
-            print(f"   Server overloaded ({response.status_code}). Waiting 15 seconds...")
-            time.sleep(15)
-            attempt += 1
+        if response.status_code in (500, 502, 503, 504, 408, 409, 425):
+            label = (
+                f"Server overloaded ({response.status_code})"
+                if response.status_code in (500, 502, 503, 504)
+                else f"Temporary server error ({response.status_code})"
+            )
+            if not handle_transient_failure(label):
+                return False
             continue
 
         if response.status_code != 200:
+            request_failures += 1
             print(f"   Error ({response.status_code}): {response.text[:150]}")
-            attempt += 1
+            if request_failures >= max_retries:
+                print(
+                    f"   Giving up on chunk {c_idx}/{total_chunks} after "
+                    f"{request_failures} HTTP error response(s)."
+                )
+                return False
             time.sleep(5)
             continue
 
+        reset_transient_budget()
         try:
             data = response.json()
         except (ValueError, TypeError):
+            unexpected_failures += 1
             print("   Unexpected response from service, retrying...")
-            attempt += 1
+            if unexpected_failures >= max_retries:
+                print(
+                    f"   Giving up on chunk {c_idx}/{total_chunks} after "
+                    f"{unexpected_failures} unexpected responses."
+                )
+                return False
             continue
 
         tokens = extract_token_usage(data)
@@ -1221,8 +1293,14 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
             parts = data["candidates"][0]["content"]["parts"]
         except (KeyError, IndexError, TypeError):
             record_key_success(key, tokens)
+            unexpected_failures += 1
             print("   Unexpected response from service, retrying...")
-            attempt += 1
+            if unexpected_failures >= max_retries:
+                print(
+                    f"   Giving up on chunk {c_idx}/{total_chunks} after "
+                    f"{unexpected_failures} unexpected responses."
+                )
+                return False
             continue
 
         saved = False
@@ -1262,9 +1340,6 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
             )
             return False
         print("   Response contained no audio, retrying...")
-        attempt += 1
-
-    return False
 
 
 def process_txt_file(txt_file, index, total_files, package_output=True):
