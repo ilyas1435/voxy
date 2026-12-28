@@ -896,8 +896,19 @@ async def run_script_for_file(file_name, on_line=None):
 
 
 async def send_summary(bot, chat_id, text):
+    """Send the final result as a fresh message (never edit an older status message)."""
     try:
-        await bot.send_message(chat_id=chat_id, text=text)
+        await bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            disable_web_page_preview=True,
+        )
+    except TypeError:
+        # Fallback for telegram clients that do not accept link preview kwargs.
+        try:
+            await bot.send_message(chat_id=chat_id, text=text)
+        except Exception as e:
+            print(f"Failed to send Telegram summary: {type(e).__name__}")
     except Exception as e:
         print(f"Failed to send Telegram summary: {type(e).__name__}")
 
@@ -937,7 +948,7 @@ async def edit_status_message(bot, chat_id, message_id, text):
 
 
 async def process_upload(item):
-    """Run one file through script.py and update its single status message."""
+    """Run one file through script.py and report progress in state."""
     bot = item["bot"]
     chat_id = item["chat_id"]
     file_name = item["file_name"]
@@ -976,11 +987,9 @@ async def process_upload(item):
     summary = build_finished_summary(file_name, success, output_zip, elapsed, log)
     record = make_file_record(file_name, success, output_zip, log)
     persist_runtime_state(file_record=(file_name, record))
-    edited = await edit_status_message(
-        bot, chat_id, item.get("message_id"), summary
-    )
-    if not edited:
-        await send_summary(bot, chat_id, summary)
+    # Always send the final success/failure as a new message so it still
+    # reaches the user even if the original status message was deleted.
+    await send_summary(bot, chat_id, summary)
 
 
 def clean_inputs_and_outputs(base_dir=None):
