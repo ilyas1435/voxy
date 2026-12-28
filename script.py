@@ -42,6 +42,8 @@ DEFAULT_SETTINGS = {
     # Model and voice can be changed in db.json without editing this script.
     "model": "gemini-3.8-flash-tts",
     "voice_name": "Charon",
+    # MP3 bitrate in kbps (32 = small files with clear speech; 64/128 for higher quality).
+    "mp3_bitrate": 32,
     # 0 = no token-based limit; keys are only skipped when the API rejects them
     # (e.g. 429) until the daily reset. Set a number to skip keys after that many
     # tokens have been used today.
@@ -544,6 +546,31 @@ def get_voice_name():
     return value or DEFAULT_SETTINGS["voice_name"]
 
 
+def normalize_mp3_bitrate(value):
+    """Return a valid ffmpeg bitrate label such as '32k' (default 32 kbps)."""
+    default = DEFAULT_SETTINGS["mp3_bitrate"]
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text.endswith("k"):
+            text = text[:-1].strip()
+    else:
+        text = str(value).strip()
+    try:
+        kbps = int(float(text))
+    except (TypeError, ValueError):
+        kbps = default
+    if kbps <= 0:
+        kbps = default
+    return f"{kbps}k"
+
+
+def get_mp3_bitrate():
+    """Read settings.mp3_bitrate from db.json; default is 32 kbps."""
+    return normalize_mp3_bitrate(
+        get_setting("mp3_bitrate", DEFAULT_SETTINGS["mp3_bitrate"])
+    )
+
+
 def get_url():
     key = API_KEYS[current_key_index]
     p1 = "https://"
@@ -991,11 +1018,12 @@ def package_output_mp3s(base_path, mp3_paths):
     return package_mp3s_to_zip(standalone_output_zip_path(base_path), mp3_paths)
 
 
-def convert_wav_to_mp3(wav_path, mp3_path, bitrate=MP3_BITRATE):
+def convert_wav_to_mp3(wav_path, mp3_path, bitrate=None):
+    bitrate_arg = get_mp3_bitrate() if bitrate is None else normalize_mp3_bitrate(bitrate)
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
         "-i", wav_path,
-        "-codec:a", "libmp3lame", "-b:a", bitrate,
+        "-codec:a", "libmp3lame", "-b:a", bitrate_arg,
         mp3_path,
     ]
     result = subprocess.run(
@@ -1004,6 +1032,66 @@ def convert_wav_to_mp3(wav_path, mp3_path, bitrate=MP3_BITRATE):
     if result.returncode != 0:
         raise RuntimeError(
             result.stderr.strip() or f"ffmpeg exited with code {result.returncode}"
+        )
+
+
+def stream_merge_wavs_to_mp3(part_files, mp3_path, bitrate=None):
+    """Stream-merge validated wav parts directly into ffmpeg, avoiding a huge temp wav."""
+    if not part_files:
+        raise ValueError("No wav parts to merge")
+    params = None
+    for file_path in part_files:
+        with wave.open(file_path, "rb") as wf:
+            current = (wf.getnchannels(), wf.getsampwidth(), wf.getframerate())
+            if wf.getnframes() <= 0:
+                raise ValueError(f"Empty audio part: {file_path}")
+            if params is None:
+                params = current
+            elif current != params:
+                raise ValueError(
+                    f"Audio properties mismatch in {file_path}: {current} != {params}"
+                )
+    channels, sampwidth, rate = params
+    pcm_codecs = {1: "u8", 2: "s16le", 3: "s24le", 4: "s32le"}
+    if sampwidth not in pcm_codecs:
+        raise ValueError(f"Unsupported wav sample width: {sampwidth}")
+    bitrate_arg = get_mp3_bitrate() if bitrate is None else normalize_mp3_bitrate(bitrate)
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", pcm_codecs[sampwidth], "-ar", str(rate), "-ac", str(channels),
+        "-i", "pipe:0",
+        "-codec:a", "libmp3lame", "-b:a", bitrate_arg,
+        mp3_path,
+    ]
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+    )
+    try:
+        for file_path in part_files:
+            with wave.open(file_path, "rb") as wf:
+                while True:
+                    frames = wf.readframes(rate * 10)
+                    if not frames:
+                        break
+                    try:
+                        proc.stdin.write(frames)
+                    except BrokenPipeError:
+                        break
+    except Exception:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+    stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
+    returncode = proc.wait()
+    if returncode != 0:
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(
+            stderr_text or f"ffmpeg exited with code {returncode}"
         )
 
 
@@ -1034,7 +1122,7 @@ def convert_existing_wav(base_path, temp_dir):
         return False
 
     mp3_path = base_path + ".mp3"
-    print(f"Converting existing wav {legacy_wav} to {mp3_path} (bitrate {MP3_BITRATE})...")
+    print(f"Converting existing wav {legacy_wav} to {mp3_path} (bitrate {get_mp3_bitrate()})...")
     convert_wav_to_mp3(legacy_wav, mp3_path)
     os.remove(legacy_wav)
     print(f"Created {mp3_path} and deleted {legacy_wav}.")
@@ -1469,22 +1557,20 @@ def process_txt_file(txt_file, index, total_files, package_output=True):
         f"(max 2 hours each, split at sentence boundaries)..."
     )
 
+    mp3_bitrate = get_mp3_bitrate()
     for out_idx, (group_files, mp3_path) in enumerate(zip(groups, output_mp3s), start=1):
-        wav_path = os.path.splitext(mp3_path)[0] + ".wav"
         group_seconds = sum(get_wav_duration(p) for p in group_files)
         print(
             f"   Output {out_idx}/{total_outputs}: merging {len(group_files)} part(s) "
             f"(~{group_seconds / 60:.1f} min) -> {mp3_path}"
         )
         try:
-            merge_wav_files(group_files, wav_path)
-            convert_wav_to_mp3(wav_path, mp3_path)
+            stream_merge_wavs_to_mp3(group_files, mp3_path, mp3_bitrate)
         except Exception as e:
             print(f"   Failed to merge/convert output {out_idx}: {e}")
-            # Keep parts and wav; file stays incomplete so it can resume later
+            # Keep parts; file stays incomplete so it can resume later
             return "failed"
-        os.remove(wav_path)
-        print(f"   Created {mp3_path} (bitrate {MP3_BITRATE}) and deleted wav.")
+        print(f"   Created {mp3_path} (bitrate {mp3_bitrate}) directly from parts.")
 
     # Remove any legacy wav left from an older version after success
     legacy_wav = base_path + ".wav"

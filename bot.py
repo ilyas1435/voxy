@@ -34,7 +34,8 @@ DOWNLOAD_BASE_URL = ""
 WELCOME_TEXT = (
     "👋 أرسل ملف .txt أو .zip وسأحوّله إلى صوت وأحفظ الناتج عندي.\n"
     "📋 /queue أو /status لمتابعة قائمة الانتظار، /files للملفات الجاهزة، "
-    "/clear لمسح المنتظرين، /clean لحذف كل الملفات والسجل."
+    "/key لتفاصيل المفاتيح، /clear لمسح المنتظرين، "
+    "/clean لحذف الملفات المنتهية والسجل (مع استثناء الجاري والمنتظر)."
 )
 UNSUPPORTED_TEXT = "⚠️ أرسل ملف .txt أو .zip فقط."
 
@@ -211,11 +212,18 @@ def next_pacific_midnight_epoch(now_ts=None):
     return midnight.timestamp()
 
 
-def summarize_keys_status(base_dir=None, now_ts=None):
-    """Return (active, quota_exhausted, invalid_dead) using script.py's db rules.
+def format_utc_epoch(epoch):
+    try:
+        dt = datetime.fromtimestamp(float(epoch), timezone.utc)
+        return dt.strftime("%Y-%m-%d %H:%M UTC")
+    except (TypeError, ValueError, OSError):
+        return "غير معروف"
 
-    Matches script.py: invalid keys are permanent; exhausted/cooldown/token-limit
-    keys are temporarily unavailable and reset with the Pacific quota day.
+
+def collect_keys_status(base_dir=None, now_ts=None):
+    """Collect per-key status from api_keys.json + db.json without exposing secrets.
+
+    Returns a dict with counts and a list of per-key dicts in file order.
     """
     base = base_dir or BASE_DIR
     keys_path = os.path.join(base, "api_keys.json")
@@ -243,55 +251,125 @@ def summarize_keys_status(base_dir=None, now_ts=None):
     settings = db.get("settings") if isinstance(db.get("settings"), dict) else {}
     token_limit = settings.get("token_limit_per_key", 0) or 0
     records = db.get("keys") if isinstance(db.get("keys"), dict) else {}
+    reset_at = next_pacific_midnight_epoch(now)
 
-    active = 0
-    quota_exhausted = 0
-    invalid_dead = 0
-    for key in keys:
+    items = []
+    counts = {"active": 0, "temporarily_unavailable": 0, "invalid_dead": 0}
+    for index, key in enumerate(keys, start=1):
         fp = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
         rec = records.get(fp)
         if not isinstance(rec, dict):
-            active += 1
-            continue
+            rec = {}
+        status = "active"
+        until = None
+        reason = ""
         if rec.get("invalid"):
-            invalid_dead += 1
-            continue
-        if rec.get("date") != today:
-            active += 1
-            continue
-
-        temporarily_unavailable = False
-        if rec.get("exhausted"):
-            try:
-                until = float(rec.get("exhausted_until") or 0)
-            except (TypeError, ValueError):
-                until = 0.0
-            if until <= 0:
-                until = next_pacific_midnight_epoch(now)
-            if now < until:
-                temporarily_unavailable = True
-        if not temporarily_unavailable:
-            try:
-                cooldown_until = float(rec.get("cooldown_until") or 0)
-            except (TypeError, ValueError):
-                cooldown_until = 0.0
-            if cooldown_until > now:
-                temporarily_unavailable = True
-        if not temporarily_unavailable and token_limit > 0:
-            try:
-                used = float(rec.get("used_tokens_today", 0) or 0)
-            except (TypeError, ValueError):
-                used = 0
-            if used >= token_limit:
-                temporarily_unavailable = True
-
-        if temporarily_unavailable:
-            quota_exhausted += 1
+            status = "invalid"
+            reason = "مفتاح تالف / غير مصرح به"
+        elif rec.get("date") != today:
+            status = "active"
         else:
-            active += 1
+            if rec.get("exhausted"):
+                try:
+                    until = float(rec.get("exhausted_until") or 0)
+                except (TypeError, ValueError):
+                    until = 0.0
+                if until <= 0:
+                    until = reset_at
+                if now < until:
+                    status = "exhausted"
+                    reason = "حصة اليوم مستنفدة"
+            if status == "active":
+                try:
+                    cooldown_until = float(rec.get("cooldown_until") or 0)
+                except (TypeError, ValueError):
+                    cooldown_until = 0.0
+                if cooldown_until > now:
+                    status = "cooldown"
+                    until = cooldown_until
+                    reason = "تبريد مؤقت بعد 429"
+            if status == "active" and token_limit > 0:
+                try:
+                    used = float(rec.get("used_tokens_today", 0) or 0)
+                except (TypeError, ValueError):
+                    used = 0
+                if used >= token_limit:
+                    status = "token_limit"
+                    until = reset_at
+                    reason = "بلغ حد التوكنز اليومي"
+        if status == "invalid":
+            counts["invalid_dead"] += 1
+        elif status == "active":
+            counts["active"] += 1
+        else:
+            counts["temporarily_unavailable"] += 1
+        items.append({
+            "index": index,
+            "status": status,
+            "reason": reason,
+            "until": until,
+            "until_text": format_utc_epoch(until) if until else "",
+            "remaining_seconds": max(0.0, until - now) if until else 0.0,
+            "requests_today": rec.get("requests_today", 0) or 0,
+            "tokens_today": rec.get("used_tokens_today", 0) or 0,
+        })
+    return {
+        "total": len(keys),
+        "active": counts["active"],
+        "temporary_unavailable": counts["temporarily_unavailable"],
+        "invalid_dead": counts["invalid_dead"],
+        "keys": items,
+        "now": now,
+    }
 
-    return active, quota_exhausted, invalid_dead
 
+def summarize_keys_status(base_dir=None, now_ts=None):
+    """Return (active, quota_exhausted, invalid_dead) using script.py's db rules.
+
+    Matches script.py: invalid keys are permanent; exhausted/cooldown/token-limit
+    keys are temporarily unavailable and reset with the Pacific quota day.
+    """
+    info = collect_keys_status(base_dir, now_ts)
+    if info is None:
+        return None
+    return (
+        info["active"],
+        info["temporary_unavailable"],
+        info["invalid_dead"],
+    )
+
+
+def build_keys_message(base_dir=None, now_ts=None):
+    info = collect_keys_status(base_dir, now_ts)
+    if info is None:
+        return "⚠️ تعذر قراءة حالة المفاتيح."
+    lines = [
+        f"🔑 حالة المفاتيح ({info['total']} مفتاح):",
+        f"✅ نشط: {info['active']} | ⏸️ مستنفد مؤقتاً: {info['temporary_unavailable']} | ⛔ تالف: {info['invalid_dead']}",
+        "",
+    ]
+    labels = {
+        "active": "✅ نشط",
+        "exhausted": "⏸️ مستنفد مؤقتاً",
+        "cooldown": "⏳ تبريد مؤقت",
+        "token_limit": "⏸️ حد التوكنز",
+        "invalid": "⛔ تالف",
+    }
+    for item in info["keys"]:
+        usage = (
+            f"طلبات: {item['requests_today']} | توكنز: {item['tokens_today']}"
+        )
+        if item["status"] == "active":
+            lines.append(f"{item['index']}. {labels[item['status']]} — {usage}")
+        elif item["status"] == "invalid":
+            lines.append(f"{item['index']}. {labels[item['status']]} — {item['reason']}")
+        else:
+            remaining = format_remaining_time(item["remaining_seconds"])
+            lines.append(
+                f"{item['index']}. {labels[item['status']]} — {item['reason']} | "
+                f"يتجدد/ينتهي: {item['until_text']} (متبقي {remaining}) | {usage}"
+            )
+    return "\n".join(lines)
 
 def format_processing_message(file_name, size):
     return f"⏳ جاري معالجة: {file_name} ({format_file_size(size)})"
@@ -992,9 +1070,44 @@ async def process_upload(item):
     await send_summary(bot, chat_id, summary)
 
 
-def clean_inputs_and_outputs(base_dir=None):
-    """Delete top-level input .txt/.zip files and generated .zip files in voxy_output/."""
+def protected_file_names(base_dir=None):
+    """Names of files that are currently running or waiting in the queue/state."""
+    names = []
+    if isinstance(_current_job, dict) and _current_job.get("file_name"):
+        names.append(_current_job["file_name"])
+    for item in queue_runtime_items():
+        if item.get("file_name"):
+            names.append(item["file_name"])
+    state = load_state(base_dir)
+    current = state.get("current")
+    if isinstance(current, dict) and current.get("file_name"):
+        names.append(current["file_name"])
+    for item in state.get("queue", []):
+        if isinstance(item, dict) and item.get("file_name"):
+            names.append(item["file_name"])
+    unique = []
+    for name in names:
+        clean_name = os.path.basename(str(name))
+        if clean_name and clean_name not in unique:
+            unique.append(clean_name)
+    return unique
+
+
+def clean_inputs_and_outputs(base_dir=None, protected_names=None):
+    """Delete finished inputs/outputs while keeping running/queued jobs.
+
+    Returns (deleted, freed, failed). Active and queued inputs and their output
+    zips are skipped; tracking records for finished files are dropped while
+    active/queued state is preserved.
+    """
     base = base_dir or BASE_DIR
+    if protected_names is None:
+        protected_names = protected_file_names(base)
+    protected = {os.path.basename(str(n)) for n in protected_names if n}
+    protected_stems = {
+        os.path.splitext(name)[0].lower() for name in protected
+        if name.lower().endswith((".txt", ".zip"))
+    }
     deleted = 0
     freed = 0
     failed = 0
@@ -1017,6 +1130,8 @@ def clean_inputs_and_outputs(base_dir=None):
     for name in entries:
         if not name.lower().endswith((".txt", ".zip")):
             continue
+        if name in protected:
+            continue
         path = os.path.join(base, name)
         if os.path.isfile(path):
             remove_file(path)
@@ -1027,10 +1142,24 @@ def clean_inputs_and_outputs(base_dir=None):
             for name in files:
                 if not name.lower().endswith(".zip"):
                     continue
+                stem = os.path.splitext(name)[0].lower()
+                if name in protected or stem in protected_stems:
+                    continue
                 path = os.path.join(root, name)
                 if os.path.isfile(path):
                     remove_file(path)
-    clear_state(base)
+
+    state = load_state(base)
+    files_state = state.get("files")
+    if isinstance(files_state, dict):
+        state["files"] = {
+            name: rec for name, rec in files_state.items()
+            if name in protected
+        }
+    if not state.get("current") and not state.get("queue") and not state.get("files"):
+        clear_state(base)
+    else:
+        save_state(state, base)
     return deleted, freed, failed
 
 
@@ -1189,6 +1318,8 @@ async def handle_message(update, context):
         )
     elif command == "/files":
         await message.reply_text(build_files_message())
+    elif command == "/key":
+        await message.reply_text(build_keys_message())
     elif command == "/clear":
         current_file, _ = get_queue_snapshot()
         cleared_items = drain_pending_jobs()
@@ -1210,18 +1341,19 @@ async def handle_message(update, context):
             reply += f"\n⏳ العملية الحالية مستمرة: {current_file}"
         await message.reply_text(reply)
     elif command == "/clean":
-        if is_bot_busy():
-            await message.reply_text(
-                "⚠️ ما ينفعش أنظف دلوقتي: فيه ملف قيد المعالجة أو في الطابور.\n"
-                "استنى يخلص أو استخدم /clear لمسح المنتظرين الأول."
-            )
-            return
-        deleted, freed, failed = clean_inputs_and_outputs()
+        protected = protected_file_names()
+        deleted, freed, failed = clean_inputs_and_outputs(
+            protected_names=protected
+        )
         if deleted:
             reply = f"🧹 تم حذف {deleted} ملف وتحرير {format_file_size(freed)} من المساحة."
+        elif protected:
+            reply = "🧹 لا توجد ملفات منتهية للحذف حالياً."
         else:
             reply = "🧹 لا توجد ملفات .txt أو .zip للحذف."
-        reply += "\n🗂️ تم مسح سجل الملفات وحالة الطابور."
+        if protected:
+            reply += f"\n⏭️ تم استثناء {len(protected)} ملف قيد المعالجة أو في الانتظار."
+        reply += "\n🗂️ تم مسح سجل الملفات المنتهية."
         if failed:
             reply += f"\n⚠️ فشل حذف {failed} ملف."
         await message.reply_text(reply)
