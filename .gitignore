@@ -1,5 +1,6 @@
 api_keys.json
 telegram.json
+archive_config.json
 db.json
 jobs.json
 bot_state.json

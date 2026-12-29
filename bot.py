@@ -3,6 +3,7 @@
 
 import asyncio
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -13,9 +14,16 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 try:
-    from telegram.ext import Application, MessageHandler, filters
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+except ImportError:
+    InlineKeyboardButton = None
+    InlineKeyboardMarkup = None
+
+try:
+    from telegram.ext import Application, CallbackQueryHandler, MessageHandler, filters
 except ImportError:
     Application = None
+    CallbackQueryHandler = None
     MessageHandler = None
     filters = None
 
@@ -27,6 +35,21 @@ STATE_FILE_NAME = "bot_state.json"
 OUTPUT_ROOT_NAME = "voxy_output"
 PACIFIC_TZ = ZoneInfo("America/Los_Angeles")
 
+
+def _load_archive_uploader():
+    """Load archive_uploader.py from the bot directory without relying on sys.path."""
+    path = os.path.join(BASE_DIR, "archive_uploader.py")
+    spec = importlib.util.spec_from_file_location("voxy_archive_uploader", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"archive_uploader.py not found at {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["voxy_archive_uploader"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+archive_uploader = _load_archive_uploader()
+
 BOT_TOKEN = ""
 ALLOWED_CHAT_ID = ""
 DOWNLOAD_BASE_URL = ""
@@ -35,7 +58,8 @@ WELCOME_TEXT = (
     "👋 أرسل ملف .txt أو .zip وسأحوّله إلى صوت وأحفظ الناتج عندي.\n"
     "📋 /queue أو /status لمتابعة قائمة الانتظار، /files للملفات الجاهزة، "
     "/key لتفاصيل المفاتيح، /clear لمسح المنتظرين، "
-    "/clean لحذف الملفات المنتهية والسجل (مع استثناء الجاري والمنتظر)."
+    "/clean لحذف الملفات المنتهية والسجل (مع استثناء الجاري والمنتظر).\n"
+    "☁️ /archive_api لضبط مفاتيح Archive.org، /archive لرفع الملفات الجاهزة."
 )
 UNSUPPORTED_TEXT = "⚠️ أرسل ملف .txt أو .zip فقط."
 
@@ -44,6 +68,7 @@ _running_tasks = set()
 _job_queue = None
 _worker_task = None
 _current_job = None
+_archive_input_state = None
 
 # Run script.py's main() with its own Telegram notifications suppressed, so the
 # bot's final summary is the only notification for a bot-triggered job.
@@ -686,10 +711,11 @@ def get_job_queue():
 
 def reset_queue_state():
     """Reset queue globals (useful in tests and clean shutdowns)."""
-    global _job_queue, _worker_task, _current_job
+    global _job_queue, _worker_task, _current_job, _archive_input_state
     _job_queue = None
     _worker_task = None
     _current_job = None
+    _archive_input_state = None
     _running_tasks.clear()
 
 
@@ -1227,6 +1253,241 @@ async def restore_pending_jobs(application):
         persist_runtime_state()
 
 
+def get_archive_manager():
+    """Return the shared Archive.org upload manager (patchable in tests)."""
+    return archive_uploader.default_manager
+
+
+def build_archive_cancel_keyboard():
+    if InlineKeyboardButton is None or InlineKeyboardMarkup is None:
+        return None
+    try:
+        button = InlineKeyboardButton("Cancel", callback_data="archive_cancel")
+        return InlineKeyboardMarkup([[button]])
+    except Exception:
+        return None
+
+
+async def _try_delete_message(message):
+    """Best-effort removal of credential messages from the chat."""
+    delete_fn = getattr(message, "delete", None)
+    if callable(delete_fn):
+        try:
+            await delete_fn()
+        except Exception:
+            pass
+
+
+def build_archive_files_message(entries):
+    lines = ["☁️ اختر ملفات الرفع إلى Archive.org (أرقام مفصولة بفاصلة):"]
+    for position, entry in enumerate(entries, start=1):
+        name = os.path.basename(str(entry.get("output", "")))
+        lines.append(
+            f"{position}. {name} ({format_file_size(entry.get('size', 0))})"
+        )
+    lines.append("مثال: 1 أو 1, 3")
+    return "\n".join(lines)
+
+
+async def start_archive_api_setup(message, text):
+    """Handle /archive_api and optionally direct key arguments."""
+    global _archive_input_state
+    parts = (text or "").strip().split()
+    if len(parts) >= 3:
+        access, secret = parts[1], parts[2]
+        try:
+            archive_uploader.save_credentials(access, secret, base_dir=BASE_DIR)
+        except ValueError:
+            await message.reply_text("⚠️ المفاتيح غير صالحة. أعد /archive_api.")
+            return
+        _archive_input_state = None
+        await _try_delete_message(message)
+        await message.reply_text("✅ تم حفظ مفاتيح Archive.org في archive_config.json.")
+        return
+    if len(parts) == 2:
+        _archive_input_state = {
+            "mode": "archive_secret",
+            "access_key": parts[1],
+        }
+        await message.reply_text("🔐 أرسل secret_key الخاص بـ Archive.org:")
+        return
+    _archive_input_state = {"mode": "archive_access"}
+    await message.reply_text(
+        "🔑 أرسل access_key الخاص بـ Archive.org:\n"
+        "أو استخدم: /archive_api ACCESS_KEY SECRET_KEY"
+    )
+
+
+async def start_archive_command(message):
+    """Handle /archive: require credentials, then list available files."""
+    global _archive_input_state
+    config = archive_uploader.load_config(BASE_DIR)
+    if not archive_uploader.config_has_credentials(config):
+        _archive_input_state = {"mode": "archive_access"}
+        await message.reply_text(
+            "⚠️ مفاتيح Archive.org غير مضبوطة.\n"
+            "🔑 أرسل access_key الآن (أو استخدم /archive_api):"
+        )
+        return
+    entries = list_available_files(BASE_DIR)
+    if not entries:
+        await message.reply_text("📂 لا توجد ملفات جاهزة للرفع إلى Archive.org حالياً.")
+        return
+    _archive_input_state = {"mode": "archive_select", "entries": entries}
+    await message.reply_text(build_archive_files_message(entries))
+
+
+async def watch_archive_batch(bot, chat_id, batch_id):
+    """Wait for an Archive.org batch and send the final fresh message."""
+    manager = get_archive_manager()
+    try:
+        await manager.wait(batch_id)
+        result = manager.format_result_message(batch_id)
+    except Exception as exc:
+        result = f"❌ فشل رفع Archive.org: {type(exc).__name__}"
+    await send_summary(bot, chat_id, result)
+
+
+async def process_archive_input(message, context, text):
+    """Consume plain text while waiting for Archive keys or file selection.
+
+    Returns True when the text was consumed by the Archive flow.
+    """
+    global _archive_input_state
+    state = _archive_input_state
+    if not isinstance(state, dict):
+        return False
+    stripped = (text or "").strip()
+    if not stripped:
+        return False
+    if stripped.lower() in ("cancel", "إلغاء"):
+        _archive_input_state = None
+        await message.reply_text("🛑 تم إلغاء عملية Archive.org.")
+        return True
+    mode = state.get("mode")
+    if mode == "archive_access":
+        tokens = stripped.split()
+        if len(tokens) >= 2:
+            try:
+                archive_uploader.save_credentials(
+                    tokens[0], tokens[1], base_dir=BASE_DIR
+                )
+            except ValueError:
+                await message.reply_text("⚠️ المفاتيح غير صالحة. أرسل access_key مرة أخرى.")
+                return True
+            _archive_input_state = None
+            await _try_delete_message(message)
+            await message.reply_text(
+                "✅ تم حفظ مفاتيح Archive.org في archive_config.json."
+            )
+            return True
+        if len(tokens) != 1:
+            await message.reply_text("⚠️ أرسل access_key صحيحاً بدون مسافات.")
+            return True
+        _archive_input_state = {
+            "mode": "archive_secret",
+            "access_key": tokens[0],
+        }
+        await message.reply_text("🔐 أرسل secret_key الخاص بـ Archive.org:")
+        return True
+    if mode == "archive_secret":
+        tokens = stripped.split()
+        if len(tokens) != 1:
+            await message.reply_text("⚠️ أرسل secret_key صحيحاً بدون مسافات.")
+            return True
+        try:
+            archive_uploader.save_credentials(
+                state.get("access_key", ""), tokens[0], base_dir=BASE_DIR
+            )
+        except ValueError:
+            await message.reply_text("⚠️ المفاتيح غير صالحة. استخدم /archive_api.")
+            return True
+        _archive_input_state = None
+        await _try_delete_message(message)
+        await message.reply_text("✅ تم حفظ مفاتيح Archive.org في archive_config.json.")
+        return True
+    if mode == "archive_select":
+        entries = state.get("entries") or []
+        try:
+            indices = archive_uploader.parse_file_selection(stripped, len(entries))
+        except ValueError:
+            await message.reply_text(
+                "⚠️ اختيار غير صالح. أرسل رقم ملف أو أرقاماً مفصولة بفاصلة مثل: 1, 3"
+            )
+            return True
+        selected = [entries[i] for i in indices]
+        _archive_input_state = None
+        paths = []
+        for entry in selected:
+            rel = str(entry.get("output") or "").replace("\\", "/").lstrip("/")
+            path = os.path.join(BASE_DIR, *[part for part in rel.split("/") if part])
+            if not os.path.isfile(path):
+                await message.reply_text(
+                    f"❌ الملف لم يعد موجوداً: {os.path.basename(rel)}"
+                )
+                return True
+            paths.append(path)
+        manager = get_archive_manager()
+        try:
+            batch_id = manager.start_batch(paths, base_dir=BASE_DIR)
+        except Exception as exc:
+            await message.reply_text(f"❌ تعذر بدء الرفع: {type(exc).__name__}: {exc}")
+            return True
+        chat = getattr(message, "chat", None)
+        chat_id = getattr(chat, "id", ALLOWED_CHAT_ID)
+        task = asyncio.create_task(watch_archive_batch(context.bot, chat_id, batch_id))
+        _running_tasks.add(task)
+        task.add_done_callback(_running_tasks.discard)
+        names = "\n".join(f"• {os.path.basename(p)}" for p in paths)
+        await message.reply_text(
+            f"☁️ بدأ رفع {len(paths)} ملف إلى Archive.org:\n{names}\n"
+            f"🆔 {batch_id}\n📊 تابع التقدم عبر /status"
+        )
+        return True
+    _archive_input_state = None
+    return False
+
+
+async def handle_callback(update, context):
+    """Handle inline Archive.org Cancel buttons."""
+    query = getattr(update, "callback_query", None)
+    if query is None:
+        return
+    allowed = is_allowed_update(update)
+    if not allowed:
+        callback_message = getattr(query, "message", None)
+        chat = getattr(callback_message, "chat", None)
+        allowed = chat is not None and str(getattr(chat, "id", "")) == str(ALLOWED_CHAT_ID)
+    if not allowed:
+        return
+    data = str(getattr(query, "data", "") or "")
+    if not data.startswith("archive_cancel"):
+        return
+    batch_id = data.split(":", 1)[1] if ":" in data else None
+    cancelled = get_archive_manager().cancel(batch_id)
+    try:
+        answer = getattr(query, "answer", None)
+        if callable(answer):
+            await answer(
+                "🛑 تم إلغاء الرفع." if cancelled else "لا يوجد رفع نشط."
+            )
+    except Exception:
+        pass
+    callback_message = getattr(query, "message", None)
+    if callback_message is not None:
+        try:
+            bot = getattr(context, "bot", None)
+            edit_markup = getattr(bot, "edit_message_reply_markup", None)
+            if callable(edit_markup):
+                await edit_markup(
+                    chat_id=getattr(callback_message.chat, "id", None),
+                    message_id=getattr(callback_message, "message_id", None),
+                    reply_markup=None,
+                )
+        except Exception:
+            pass
+
+
 def is_allowed_update(update):
     message = getattr(update, "message", None)
     chat = getattr(update, "effective_chat", None)
@@ -1320,14 +1581,31 @@ async def handle_message(update, context):
                 if isinstance(item, dict) and item.get("file_name")
             ]
         wait_info = load_key_wait_info() if current_file else None
-        await message.reply_text(
-            build_queue_status_message(
-                current_file, pending_files, completed_files_count(),
-                current_progress, wait_info
-            )
+        status_text = build_queue_status_message(
+            current_file, pending_files, completed_files_count(),
+            current_progress, wait_info
         )
+        reply_kwargs = {}
+        if command == "/status":
+            archive_section = get_archive_manager().build_status_section()
+            if archive_section:
+                status_text = f"{status_text}\n\n{archive_section}"
+                keyboard = build_archive_cancel_keyboard()
+                if keyboard is not None:
+                    reply_kwargs["reply_markup"] = keyboard
+        if reply_kwargs:
+            try:
+                await message.reply_text(status_text, **reply_kwargs)
+            except TypeError:
+                await message.reply_text(status_text)
+        else:
+            await message.reply_text(status_text)
     elif command == "/files":
         await message.reply_text(build_files_message())
+    elif command == "/archive_api":
+        await start_archive_api_setup(message, text)
+    elif command == "/archive":
+        await start_archive_command(message)
     elif command == "/key":
         await message.reply_text(build_keys_message())
     elif command == "/clear":
@@ -1368,6 +1646,8 @@ async def handle_message(update, context):
             reply += f"\n⚠️ فشل حذف {failed} ملف."
         await message.reply_text(reply)
     elif text:
+        if await process_archive_input(message, context, text):
+            return
         await message.reply_text(UNSUPPORTED_TEXT)
 
 
@@ -1390,6 +1670,8 @@ def main():
         await restore_pending_jobs(app)
 
     application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    if CallbackQueryHandler is not None:
+        application.add_handler(CallbackQueryHandler(handle_callback))
     application.add_handler(MessageHandler(filters.ALL, handle_message))
     print("voxy Telegram bot started. Waiting for .txt or .zip files...")
     application.run_polling()
