@@ -339,6 +339,26 @@ def summarize_keys_status(base_dir=None, now_ts=None):
     )
 
 
+def format_hours_until(seconds):
+    """Format a remaining duration in Arabic as a rounded-up number of hours."""
+    try:
+        remaining = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        remaining = 0.0
+    if remaining < 3600:
+        return "بعد أقل من ساعة"
+    hours = int(remaining // 3600)
+    if remaining % 3600:
+        hours += 1
+    if hours == 1:
+        return "بعد ساعة"
+    if hours == 2:
+        return "بعد ساعتين"
+    if 3 <= hours <= 10:
+        return f"بعد {hours} ساعات"
+    return f"بعد {hours} ساعة"
+
+
 def build_keys_message(base_dir=None, now_ts=None):
     info = collect_keys_status(base_dir, now_ts)
     if info is None:
@@ -346,29 +366,19 @@ def build_keys_message(base_dir=None, now_ts=None):
     lines = [
         f"🔑 حالة المفاتيح ({info['total']} مفتاح):",
         f"✅ نشط: {info['active']} | ⏸️ مستنفد مؤقتاً: {info['temporary_unavailable']} | ⛔ تالف: {info['invalid_dead']}",
-        "",
     ]
-    labels = {
-        "active": "✅ نشط",
-        "exhausted": "⏸️ مستنفد مؤقتاً",
-        "cooldown": "⏳ تبريد مؤقت",
-        "token_limit": "⏸️ حد التوكنز",
-        "invalid": "⛔ تالف",
-    }
-    for item in info["keys"]:
-        usage = (
-            f"طلبات: {item['requests_today']} | توكنز: {item['tokens_today']}"
-        )
-        if item["status"] == "active":
-            lines.append(f"{item['index']}. {labels[item['status']]} — {usage}")
-        elif item["status"] == "invalid":
-            lines.append(f"{item['index']}. {labels[item['status']]} — {item['reason']}")
-        else:
-            remaining = format_remaining_time(item["remaining_seconds"])
+    if info["temporary_unavailable"]:
+        next_until = None
+        for item in info["keys"]:
+            if item["status"] in ("exhausted", "cooldown", "token_limit") and item.get("until"):
+                if next_until is None or item["until"] < next_until:
+                    next_until = item["until"]
+        if next_until is not None:
             lines.append(
-                f"{item['index']}. {labels[item['status']]} — {item['reason']} | "
-                f"يتجدد/ينتهي: {item['until_text']} (متبقي {remaining}) | {usage}"
+                f"🔄 التجديد القادم: {format_hours_until(next_until - info['now'])}"
             )
+    else:
+        lines.append("🔄 التجديد القادم: لا يوجد")
     return "\n".join(lines)
 
 def format_processing_message(file_name, size):
