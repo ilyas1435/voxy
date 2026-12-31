@@ -461,11 +461,14 @@ a:hover { text-decoration: underline; }
 button, input, textarea, select { font-family: inherit; }
 .wrap { width: min(1180px, 100%); margin: 0 auto; padding: 20px 16px 56px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
-.topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.brand-wrap { min-width: 0; }
 .brand { display: flex; align-items: center; gap: 11px; font-weight: 700; font-size: 1.3rem; letter-spacing: -.2px; }
 .logo { width: 40px; height: 40px; border-radius: 13px; display: grid; place-items: center; background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #06111d; font-weight: 700; font-size: 1.15rem; box-shadow: 0 6px 18px rgba(94,234,212,.18); }
 .sub { color: var(--muted); font-size: .9rem; }
-.top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.logout-form { margin: 0; }
+.logout-btn { color: #ffd8e2; border-color: rgba(251,113,133,.28); background: rgba(251,113,133,.07); }
+.logout-btn:hover { border-color: var(--danger); background: rgba(251,113,133,.14); }
 .tabs { display: flex; gap: 6px; overflow-x: auto; padding: 6px; margin: 0 0 18px; background: rgba(15,21,36,.82); border: 1px solid var(--line); border-radius: 16px; scrollbar-width: none; }
 .tabs::-webkit-scrollbar { display: none; }
 .tab { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 7px; padding: 9px 14px; border-radius: 11px; color: var(--muted); font-weight: 500; font-size: .92rem; white-space: nowrap; }
@@ -517,6 +520,19 @@ textarea { min-height: 92px; resize: vertical; direction: ltr; }
 .stat { background: rgba(15,21,36,.82); border: 1px solid var(--line); border-radius: 15px; padding: 13px 14px; }
 .stat .num { font-size: 1.35rem; font-weight: 700; line-height: 1.2; }
 .stat .lbl { color: var(--muted); font-size: .8rem; margin-top: 2px; }
+.stats.mini-stats { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 14px; }
+.mini-stats .stat { display: flex; align-items: center; gap: 9px; padding: 8px 11px; border-radius: 12px; min-width: 0; }
+.mini-stats .stat-ico { width: 28px; height: 28px; flex: 0 0 28px; border-radius: 9px; display: grid; place-items: center; font-size: .9rem; background: rgba(255,255,255,.04); }
+.mini-stats .stat .num { font-size: 1.08rem; font-weight: 700; }
+.mini-stats .stat .lbl { font-size: .73rem; margin-top: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mini-stats .stat-files { border-color: rgba(96,165,250,.30); background: linear-gradient(135deg, rgba(59,130,246,.14), rgba(15,21,36,.78)); }
+.mini-stats .stat-files .num, .mini-stats .stat-files .stat-ico { color: #93c5fd; }
+.mini-stats .stat-queue { border-color: rgba(251,191,36,.28); background: linear-gradient(135deg, rgba(245,158,11,.12), rgba(15,21,36,.78)); }
+.mini-stats .stat-queue .num, .mini-stats .stat-queue .stat-ico { color: #fcd34d; }
+.mini-stats .stat-keys { border-color: rgba(52,211,153,.32); background: linear-gradient(135deg, rgba(16,185,129,.13), rgba(15,21,36,.78)); }
+.mini-stats .stat-keys .num-active { color: #34d399; }
+.mini-stats .stat-keys .num-total { color: #8fa2c0; font-size: .82em; font-weight: 500; }
+.mini-stats .stat-keys .stat-ico { color: #6ee7b7; }
 .queue-panel { display: grid; gap: 12px; }
 .queue-current { background: #0b1222; border: 1px solid var(--line); border-radius: 15px; padding: 14px; }
 .queue-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
@@ -530,14 +546,19 @@ textarea { min-height: 92px; resize: vertical; direction: ltr; }
 .pending-name { font-size: .9rem; word-break: break-word; }
 .empty { color: var(--muted); background: rgba(10,17,32,.45); border: 1px dashed var(--line2); border-radius: 13px; padding: 16px; text-align: center; font-size: .9rem; }
 .file-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
-.file-card { display: flex; flex-direction: column; gap: 10px; padding: 13px; background: rgba(10,17,32,.62); border: 1px solid var(--line); border-radius: 14px; min-width: 0; }
-.file-card:hover { border-color: var(--line2); }
+.file-card { display: flex; flex-direction: column; gap: 7px; padding: 11px 12px; background: rgba(10,17,32,.62); border: 1px solid var(--line); border-radius: 14px; min-width: 0; transition: border-color .15s ease, background .15s ease; }
+.file-card:hover { border-color: var(--line2); background: rgba(13,22,41,.78); }
 .file-top { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
-.file-icon { width: 38px; height: 38px; flex: 0 0 38px; border-radius: 11px; display: grid; place-items: center; background: var(--surface3); border: 1px solid var(--line); font-size: 1rem; }
+.file-icon { width: 36px; height: 36px; flex: 0 0 36px; border-radius: 11px; display: grid; place-items: center; background: var(--surface3); border: 1px solid var(--line); font-size: .95rem; }
 .file-info { min-width: 0; flex: 1; }
-.file-name { font-weight: 600; font-size: .92rem; word-break: break-word; }
-.file-path { color: var(--faint); font-size: .74rem; word-break: break-all; direction: ltr; text-align: right; }
-.file-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.file-name { font-weight: 600; font-size: .91rem; word-break: break-word; }
+.file-meta-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.file-meta { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.file-links { display: inline-flex; align-items: center; gap: 5px; }
+.file-links .btn.small { padding: 4px 9px; font-size: .77rem; border-radius: 8px; }
+.icon-btn { width: 29px; height: 29px; padding: 0; flex: 0 0 29px; }
+.icon-btn svg { width: 15px; height: 15px; display: block; }
+.file-select { padding-top: 1px; }
 .search-box { max-width: 320px; min-width: 200px; flex: 1; }
 .key-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
 .key-card { background: rgba(10,17,32,.62); border: 1px solid var(--line); border-radius: 14px; padding: 13px; display: grid; gap: 9px; }
@@ -565,15 +586,19 @@ textarea { min-height: 92px; resize: vertical; direction: ltr; }
 @media (max-width: 600px) {
   .wrap { padding: 12px 10px 38px; }
   .card { padding: 14px; border-radius: 16px; }
-  .topbar { align-items: flex-start; }
-  .top-actions { width: 100%; justify-content: space-between; }
+  .topbar { align-items: center; }
   .tabs { border-radius: 13px; }
   .tab { padding: 8px 11px; font-size: .86rem; }
   .form-grid { grid-template-columns: 1fr; }
   .stats { gap: 8px; }
   .stat { padding: 10px 11px; border-radius: 12px; }
   .stat .num { font-size: 1.15rem; }
-  .actions .btn, .file-actions .btn, .key-actions .btn { flex: 1 1 auto; }
+  .mini-stats .stat { padding: 7px 8px; gap: 6px; }
+  .mini-stats .stat-ico { display: none; }
+  .mini-stats .stat .num { font-size: 1rem; }
+  .mini-stats .stat .lbl { font-size: .67rem; }
+  .actions .btn, .file-links .btn, .key-actions .btn { flex: 1 1 auto; }
+  .file-links .icon-btn { flex: 0 0 29px; }
   body { font-size: 15px; }
 }
 """
@@ -1566,12 +1591,13 @@ def _nav_html(prefix, active, csrf):
     )
     return (
         '<header class="topbar">'
-        '<div><div class="brand"><span class="logo">v</span><span>voxy</span></div>'
+        '<div class="brand-wrap"><div class="brand"><span class="logo">v</span><span>voxy</span></div>'
         '<div class="sub">تحويل النصوص والمقالات إلى صوت</div></div>'
-        f'<div class="top-actions"><nav class="tabs" aria-label="التنقل">{links}</nav>'
-        f'<form method="post" action="{prefix}/logout">'
+        f'<form class="logout-form" method="post" action="{prefix}/logout">'
         f'<input type="hidden" name="csrf" value="{csrf}">'
-        '<button class="btn small" type="submit">خروج</button></form></div></header>'
+        '<button class="btn small logout-btn" type="submit" title="تسجيل الخروج">خروج</button></form>'
+        '</header>'
+        f'<nav class="tabs" aria-label="التنقل">{links}</nav>'
     )
 
 
@@ -1596,6 +1622,15 @@ def _page_shell(title, prefix, active, csrf, body, script=""):
 </html>"""
 
 
+LINK_ICON_SVG = (
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'
+    '<path d="M10 13a5 5 0 0 0 7.07 0l2-2a5 5 0 0 0-7.07-7.07l-1.1 1.1"/>'
+    '<path d="M14 11a5 5 0 0 0-7.07 0l-2 2a5 5 0 0 0 7.07 7.07l1.1-1.1"/>'
+    '</svg>'
+)
+
+
 def _file_card_html(item, idx, prefix, csrf, checkbox=True, removable=True):
     name = html.escape(item["name"])
     output = html.escape(item["output"])
@@ -1608,22 +1643,24 @@ def _file_card_html(item, idx, prefix, csrf, checkbox=True, removable=True):
         links.append(f'<a class="btn small primary" href="{url}">تحميل</a>')
     if external:
         links.append(
-            f'<a class="btn small" href="{external}" target="_blank" rel="noopener">رابط خارجي</a>'
+            f'<a class="btn small icon-btn" href="{external}" target="_blank" rel="noopener" '
+            f'title="فتح الرابط الخارجي" aria-label="فتح الرابط الخارجي">{LINK_ICON_SVG}</a>'
         )
     check = ""
     if checkbox and item.get("can_archive"):
         check = (
-            '<label class="check"><input type="checkbox" name="files" '
-            f'value="{output}"> اختيار</label>'
+            '<div class="file-select"><label class="check"><input type="checkbox" name="files" '
+            f'value="{output}"> اختيار للرفع</label></div>'
         )
     return (
         f'<article class="file-card searchable" data-name="{name.lower()}" data-ext="{ext.lower()}">'
         f'<div class="file-top"><div class="file-icon">{icon}</div>'
-        f'<div class="file-info"><div class="file-name">{idx}. {name}</div>'
-        f'<div class="meta">{html.escape(item["size_text"])} · <span class="badge">{ext}</span></div>'
-        f'<div class="file-path">{html.escape(item["output"])}</div></div></div>'
-        f'<div class="file-actions">{check}<div class="row">{"".join(links)}</div></div>'
-        '</article>'
+        f'<div class="file-info"><div class="file-name" title="{name}">{name}</div>'
+        '<div class="file-meta-row"><span class="file-meta">'
+        f'<span class="meta">{html.escape(item["size_text"])}</span>'
+        f'<span class="badge">{ext}</span></span>'
+        f'<span class="file-links">{"".join(links)}</span></div></div></div>'
+        f'{check}</article>'
     )
 
 
@@ -1711,11 +1748,15 @@ def render_dashboard(request, session):
     key_active = keys_info.get("active", "—")
     key_total = keys_info.get("total", "—")
     stats = (
-        '<div class="stats">'
-        f'<div class="stat"><div class="num">{len(files)}</div><div class="lbl">ملفات جاهزة</div></div>'
-        f'<div class="stat"><div class="num">{len(queue.get("pending") or [])}</div><div class="lbl">في الانتظار</div></div>'
-        f'<div class="stat"><div class="num">{key_active}/{key_total}</div><div class="lbl">مفاتيح نشطة</div></div>'
-        f'<div class="stat"><div class="num">{"نشط" if archive.get("active") else "—"}</div><div class="lbl">رفع Archive.org</div></div>'
+        '<div class="stats mini-stats">'
+        '<div class="stat stat-files"><span class="stat-ico">📁</span>'
+        f'<div><div class="num">{len(files)}</div><div class="lbl">ملفات جاهزة</div></div></div>'
+        '<div class="stat stat-queue"><span class="stat-ico">📋</span>'
+        f'<div><div class="num">{len(queue.get("pending") or [])}</div><div class="lbl">في الانتظار</div></div></div>'
+        '<div class="stat stat-keys"><span class="stat-ico">🔑</span>'
+        f'<div><div class="num"><span class="num-active">{html.escape(str(key_active))}</span>'
+        f'<span class="num-total">/{html.escape(str(key_total))}</span></div>'
+        '<div class="lbl">مفاتيح نشطة</div></div></div>'
         '</div>'
     )
     archive_html = ""
@@ -1736,6 +1777,7 @@ def render_dashboard(request, session):
     body = f"""
   {_flash_html(session)}
   {auth_disabled_banner}
+  <pre class="sr-only" id="keys-status">{html.escape(keys["text"])}</pre>
   {stats}
   <div class="grid">
     <section class="card half">
@@ -1765,7 +1807,7 @@ def render_dashboard(request, session):
       </form>
     </section>
 
-    <section class="card span-8">
+    <section class="card">
       <div class="section-head"><h2>📋 قائمة الانتظار</h2>
         <div class="row">
           <form method="post" action="{prefix}/clear">
@@ -1784,19 +1826,6 @@ def render_dashboard(request, session):
       </div>
       <pre class="sr-only" id="queue-status">{html.escape(queue["text"])}</pre>
       {_queue_panel_html(queue, prefix, csrf)}
-    </section>
-
-    <section class="card span-4">
-      <div class="section-head"><h2>🔑 المفاتيح</h2>
-        <a class="btn small" href="{prefix}/keys">إدارة</a></div>
-      <pre class="sr-only" id="keys-status">{html.escape(keys["text"])}</pre>
-      <p class="note">حالة مختصرة من <code>api_keys.json</code> و<code>db.json</code>.</p>
-      <div class="row">
-        <span class="badge ok">نشط {html.escape(str(keys_info.get("active", "—")))}</span>
-        <span class="badge warn">مؤقت {html.escape(str(keys_info.get("temporary_unavailable", "—")))}</span>
-        <span class="badge danger">تالف {html.escape(str(keys_info.get("invalid_dead", "—")))}</span>
-      </div>
-      <div class="actions"><a class="btn small block" href="{prefix}/keys">عرض كل المفاتيح</a></div>
     </section>
 
     <section class="card">
@@ -2021,17 +2050,30 @@ def render_keys_page(request, session):
       <span class="badge">لا تُعرض المفاتيح الخام أبداً</span></div>
     {('<div class="key-grid">' + key_cards_html + '</div>') if key_cards_html else '<div class="empty">⚠️ تعذر قراءة قائمة المفاتيح أو لا توجد مفاتيح.</div>'}
   </section>
-  <section class="card" style="margin-top:16px">
-    <h2>✏️ استبدال قائمة المفاتيح</h2>
-    <p class="note">ألصق المفاتيح الجديدة (مفتاح في كل سطر). سيتم استبدال القائمة الحالية بالكامل وحفظ الملف بصلاحيات خاصة. لا تُعرض المفاتيح الحالية هنا.</p>
-    <form method="post" action="{prefix}/keys/replace">
-      <input type="hidden" name="csrf" value="{csrf}">
-      <label class="field">المفاتيح الجديدة
-        <textarea name="keys" dir="ltr" placeholder="AIza...&#10;AIza..." required {'disabled' if busy else ''}></textarea>
-      </label>
-      <div class="actions"><button class="btn primary" type="submit" {'disabled' if busy else ''}>حفظ المفاتيح الجديدة</button></div>
-    </form>
-  </section>
+  <div class="grid" style="margin-top:16px">
+    <section class="card half">
+      <h2>➕ إضافة مفاتيح</h2>
+      <p class="note">أضف مفتاحاً أو أكثر إلى القائمة الحالية دون حذف المفاتيح الموجودة. اكتب مفتاحاً في كل سطر؛ سيتم تجاهل الفراغات والمكرر تلقائياً.</p>
+      <form method="post" action="{prefix}/keys/add">
+        <input type="hidden" name="csrf" value="{csrf}">
+        <label class="field">المفاتيح الإضافية
+          <textarea name="keys" dir="ltr" placeholder="AIza...&#10;AIza..." required {'disabled' if busy else ''}></textarea>
+        </label>
+        <div class="actions"><button class="btn primary" type="submit" {'disabled' if busy else ''}>إضافة المفاتيح</button></div>
+      </form>
+    </section>
+    <section class="card half">
+      <h2>✏️ استبدال قائمة المفاتيح</h2>
+      <p class="note">ألصق المفاتيح الجديدة (مفتاح في كل سطر). سيتم استبدال القائمة الحالية بالكامل وحفظ الملف بصلاحيات خاصة. لا تُعرض المفاتيح الحالية هنا.</p>
+      <form method="post" action="{prefix}/keys/replace">
+        <input type="hidden" name="csrf" value="{csrf}">
+        <label class="field">المفاتيح الجديدة
+          <textarea name="keys" dir="ltr" placeholder="AIza...&#10;AIza..." required {'disabled' if busy else ''}></textarea>
+        </label>
+        <div class="actions"><button class="btn primary" type="submit" {'disabled' if busy else ''}>حفظ المفاتيح الجديدة</button></div>
+      </form>
+    </section>
+  </div>
 """
     return _page_shell("المفاتيح", prefix, "keys", csrf, body)
 
@@ -2397,6 +2439,49 @@ async def handle_keys_toggle(request):
     raise web.HTTPSeeOther(public_url(request, "/keys"))
 
 
+async def handle_keys_add(request):
+    session = require_auth(request)
+    data = await require_csrf(request, session)
+    base = _base_dir(request)
+    if _keys_busy(request):
+        _add_flash(session, "⏳ لا يمكن تعديل المفاتيح أثناء وجود عملية معالجة.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    raw = str(data.get("keys") or "")
+    incoming = [token for token in re.split(r"[\s,]+", raw.strip()) if token]
+    if not incoming:
+        _add_flash(session, "⚠️ أدخل مفتاحاً واحداً على الأقل.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    if any(len(token) > 4096 for token in incoming):
+        _add_flash(session, "⚠️ أحد المفاتيح طويل جداً.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    existing = _load_api_keys_list(base)
+    seen = set(existing)
+    added = []
+    for key in incoming:
+        if key not in seen:
+            seen.add(key)
+            added.append(key)
+    if not added:
+        _add_flash(session, "⚠️ كل المفاتيح المدخلة موجودة بالفعل في القائمة.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    if len(existing) + len(added) > 500:
+        _add_flash(session, "⚠️ عدد المفاتيح كبير جداً.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    path = _api_keys_file(base)
+    payload = _read_json(path, {})
+    if not isinstance(payload, dict):
+        payload = {}
+    payload["api_keys"] = existing + added
+    try:
+        _atomic_json(path, payload, mode=0o600)
+    except Exception as exc:
+        print(f"API keys add failed: {type(exc).__name__}")
+        _add_flash(session, "❌ تعذر حفظ المفاتيح.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    _add_flash(session, f"✅ تمت إضافة {len(added)} مفتاح دون حذف المفاتيح الحالية.", "ok")
+    raise web.HTTPSeeOther(public_url(request, "/keys"))
+
+
 async def handle_keys_replace(request):
     session = require_auth(request)
     data = await require_csrf(request, session)
@@ -2444,6 +2529,7 @@ def create_app(bot_module, base_dir=None):
     app.router.add_post("/settings/security/disable", handle_settings_security_disable)
     app.router.add_post("/keys/reset", handle_keys_reset)
     app.router.add_post("/keys/toggle", handle_keys_toggle)
+    app.router.add_post("/keys/add", handle_keys_add)
     app.router.add_post("/keys/replace", handle_keys_replace)
     app.router.add_get("/setup", handle_setup_get)
     app.router.add_post("/setup", handle_setup_post)
