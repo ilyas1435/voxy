@@ -88,9 +88,28 @@ def load_auth_config(base_dir=None):
         return None
     if not isinstance(data, dict):
         return None
+    if data.get("disabled") is True:
+        return data
     if not data.get("password_hash") or not data.get("salt"):
         return None
     return data
+
+
+def auth_is_disabled(config):
+    return isinstance(config, dict) and config.get("disabled") is True
+
+
+def save_auth_disabled(base_dir=None):
+    """Disable the web password without exposing or discarding any secret."""
+    config = {"version": 1, "disabled": True, "updated_at": int(time.time())}
+    path = auth_path(base_dir)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(config, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    return config
 
 
 def save_auth_config(password, base_dir=None):
@@ -241,12 +260,38 @@ async def security_middleware(request, handler):
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
+        pending = request.get("voxy_set_session")
+        if pending:
+            token, session = pending
+            if response.cookies.get(SESSION_COOKIE) is None:
+                response.set_cookie(
+                    SESSION_COOKIE,
+                    token,
+                    max_age=SESSION_MAX_AGE,
+                    httponly=True,
+                    samesite="Lax",
+                    path=_cookie_path(request),
+                )
     return response
 
 
+def _public_session(request):
+    """Return a CSRF-capable session when the password is intentionally off."""
+    session = current_session(request)
+    if session is not None:
+        return session
+    session = _new_session()
+    _get_sessions(request.app)[session["token"]] = session
+    request["voxy_set_session"] = (session["token"], session)
+    return session
+
+
 def require_auth(request):
-    if load_auth_config(request.app["voxy_base_dir"]) is None:
+    config = load_auth_config(request.app["voxy_base_dir"])
+    if config is None:
         raise web.HTTPFound(public_url(request, "/setup"))
+    if auth_is_disabled(config):
+        return _public_session(request)
     session = current_session(request)
     if session is None:
         raise web.HTTPFound(public_url(request, "/login"))
@@ -344,6 +389,7 @@ AUTH_HTML = """<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>{title} · voxy</title>
+{font_link}
 <style>{style}</style>
 </head>
 <body>
@@ -367,6 +413,169 @@ AUTH_HTML = """<!doctype html>
 </div>
 </body>
 </html>
+"""
+
+
+FONT_LINK = (
+    '<link rel="preconnect" href="https://fonts.googleapis.com">'
+    '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+    '<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:'
+    'wght@300;400;500;600;700&display=swap" rel="stylesheet">'
+)
+
+STYLE = r"""
+:root {
+  color-scheme: dark;
+  --bg: #070b13;
+  --surface: #0f1524;
+  --surface2: #141d31;
+  --surface3: #19243c;
+  --line: #22304a;
+  --line2: #2e3f60;
+  --text: #edf4ff;
+  --muted: #91a0bc;
+  --faint: #6f7e9b;
+  --accent: #5eead4;
+  --accent2: #8b9dff;
+  --danger: #fb7185;
+  --warn: #fbbf24;
+  --ok: #34d399;
+  --radius: 18px;
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--text);
+  line-height: 1.65;
+  font-family: "IBM Plex Sans Arabic", "Segoe UI", Tahoma, sans-serif;
+  background:
+    radial-gradient(900px 420px at 85% -10%, rgba(94,234,212,.10), transparent 60%),
+    radial-gradient(760px 420px at 5% 0%, rgba(139,157,255,.12), transparent 62%),
+    var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, textarea, select { font-family: inherit; }
+.wrap { width: min(1180px, 100%); margin: 0 auto; padding: 20px 16px 56px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+.topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+.brand { display: flex; align-items: center; gap: 11px; font-weight: 700; font-size: 1.3rem; letter-spacing: -.2px; }
+.logo { width: 40px; height: 40px; border-radius: 13px; display: grid; place-items: center; background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #06111d; font-weight: 700; font-size: 1.15rem; box-shadow: 0 6px 18px rgba(94,234,212,.18); }
+.sub { color: var(--muted); font-size: .9rem; }
+.top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tabs { display: flex; gap: 6px; overflow-x: auto; padding: 6px; margin: 0 0 18px; background: rgba(15,21,36,.82); border: 1px solid var(--line); border-radius: 16px; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tab { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 7px; padding: 9px 14px; border-radius: 11px; color: var(--muted); font-weight: 500; font-size: .92rem; white-space: nowrap; }
+.tab:hover { color: var(--text); background: rgba(255,255,255,.04); text-decoration: none; }
+.tab.active { color: #06111d; background: linear-gradient(135deg, var(--accent), var(--accent2)); font-weight: 600; }
+.grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }
+.card { grid-column: span 12; min-width: 0; background: linear-gradient(180deg, rgba(20,29,49,.94), rgba(15,21,36,.96)); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px; box-shadow: 0 12px 34px rgba(0,0,0,.22); }
+.card h2 { margin: 0 0 14px; font-size: 1.05rem; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+.card h3 { margin: 0 0 8px; font-size: .98rem; font-weight: 600; }
+.half { grid-column: span 6; }
+.third { grid-column: span 4; }
+.fourth { grid-column: span 3; }
+.span-8 { grid-column: span 8; }
+.span-4 { grid-column: span 4; }
+.section-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.section-head h2 { margin: 0; }
+label.field { display: block; margin: 10px 0; color: var(--muted); font-size: .88rem; font-weight: 500; }
+input[type=text], input[type=password], input[type=file], textarea, select { width: 100%; margin-top: 6px; background: #0a1120; color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; font: inherit; outline: none; transition: border-color .15s ease, box-shadow .15s ease; }
+input::placeholder, textarea::placeholder { color: var(--faint); }
+input:focus, textarea:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(94,234,212,.10); }
+input[type=file] { padding: 8px; }
+input[type=file]::file-selector-button { background: var(--surface3); color: var(--text); border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; margin-inline-end: 10px; cursor: pointer; font-family: inherit; }
+textarea { min-height: 92px; resize: vertical; direction: ltr; }
+.check { display: inline-flex; align-items: center; gap: 8px; color: var(--text); font-size: .9rem; cursor: pointer; }
+.check input { accent-color: var(--accent); width: 17px; height: 17px; }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; border: 1px solid var(--line2); background: var(--surface3); color: var(--text); padding: 9px 14px; border-radius: 11px; cursor: pointer; font: inherit; font-weight: 500; font-size: .9rem; line-height: 1.4; transition: border-color .15s ease, background .15s ease, transform .15s ease; }
+.btn:hover { border-color: var(--accent); text-decoration: none; background: #1d2b48; }
+.btn:active { transform: translateY(1px); }
+.btn.primary { background: linear-gradient(135deg, #3dd9c0, #7f99ff); color: #06111d; border: 0; font-weight: 600; }
+.btn.primary:hover { filter: brightness(1.07); background: linear-gradient(135deg, #3dd9c0, #7f99ff); }
+.btn.danger { color: #ffd8e2; border-color: #74344a; background: rgba(251,113,133,.08); }
+.btn.danger:hover { border-color: var(--danger); background: rgba(251,113,133,.14); }
+.btn.small { padding: 6px 10px; font-size: .83rem; border-radius: 9px; }
+.btn.block { width: 100%; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.between { justify-content: space-between; }
+.actions { margin-top: 12px; }
+.badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line2); color: var(--muted); font-size: .75rem; font-weight: 500; background: rgba(255,255,255,.02); }
+.badge.ok { color: #a7f3d0; border-color: #1e6658; background: rgba(52,211,153,.10); }
+.badge.warn { color: #fde68a; border-color: #70551c; background: rgba(251,191,36,.10); }
+.badge.danger { color: #ffd0db; border-color: #7b344a; background: rgba(251,113,133,.10); }
+.badge.info { color: #ced8ff; border-color: #3e4a86; background: rgba(139,157,255,.10); }
+.meta { color: var(--muted); font-size: .82rem; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; direction: ltr; unicode-bidi: plaintext; }
+.notice { border-radius: 13px; padding: 11px 13px; margin-bottom: 12px; border: 1px solid var(--line); background: var(--surface2); white-space: normal; }
+.notice.ok { border-color: #1b6b5e; background: rgba(13,44,43,.78); color: #c4fff5; }
+.notice.err { border-color: #7a3348; background: rgba(50,21,34,.85); color: #ffd5df; }
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+.stat { background: rgba(15,21,36,.82); border: 1px solid var(--line); border-radius: 15px; padding: 13px 14px; }
+.stat .num { font-size: 1.35rem; font-weight: 700; line-height: 1.2; }
+.stat .lbl { color: var(--muted); font-size: .8rem; margin-top: 2px; }
+.queue-panel { display: grid; gap: 12px; }
+.queue-current { background: #0b1222; border: 1px solid var(--line); border-radius: 15px; padding: 14px; }
+.queue-title { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+.queue-file { font-weight: 600; word-break: break-word; }
+.progress-track { height: 9px; border-radius: 999px; overflow: hidden; background: #18233b; margin-top: 10px; }
+.progress-bar { height: 100%; width: 0%; border-radius: inherit; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .35s ease; }
+.progress-label { margin-top: 6px; color: var(--muted); font-size: .82rem; }
+.wait-banner { margin-top: 10px; padding: 10px 12px; border-radius: 12px; border: 1px solid #70551c; background: rgba(251,191,36,.08); color: #fde68a; font-size: .86rem; }
+.pending-list { display: grid; gap: 7px; margin: 0; padding: 0; list-style: none; }
+.pending-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; background: rgba(10,17,32,.62); border: 1px solid var(--line); border-radius: 12px; padding: 9px 11px; }
+.pending-name { font-size: .9rem; word-break: break-word; }
+.empty { color: var(--muted); background: rgba(10,17,32,.45); border: 1px dashed var(--line2); border-radius: 13px; padding: 16px; text-align: center; font-size: .9rem; }
+.file-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
+.file-card { display: flex; flex-direction: column; gap: 10px; padding: 13px; background: rgba(10,17,32,.62); border: 1px solid var(--line); border-radius: 14px; min-width: 0; }
+.file-card:hover { border-color: var(--line2); }
+.file-top { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.file-icon { width: 38px; height: 38px; flex: 0 0 38px; border-radius: 11px; display: grid; place-items: center; background: var(--surface3); border: 1px solid var(--line); font-size: 1rem; }
+.file-info { min-width: 0; flex: 1; }
+.file-name { font-weight: 600; font-size: .92rem; word-break: break-word; }
+.file-path { color: var(--faint); font-size: .74rem; word-break: break-all; direction: ltr; text-align: right; }
+.file-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.search-box { max-width: 320px; min-width: 200px; flex: 1; }
+.key-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
+.key-card { background: rgba(10,17,32,.62); border: 1px solid var(--line); border-radius: 14px; padding: 13px; display: grid; gap: 9px; }
+.key-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.key-stats { display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: .8rem; }
+.key-actions { display: flex; gap: 7px; flex-wrap: wrap; }
+.subnav { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 16px; padding: 5px; border: 1px solid var(--line); border-radius: 14px; background: rgba(10,17,32,.45); }
+.subtab { border: 0; background: transparent; color: var(--muted); padding: 8px 12px; border-radius: 10px; cursor: pointer; font: inherit; font-size: .89rem; }
+.subtab:hover { color: var(--text); background: rgba(255,255,255,.04); }
+.subtab.active { color: #06111d; background: linear-gradient(135deg, var(--accent), var(--accent2)); font-weight: 600; }
+.settings-panel[hidden] { display: none; }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; }
+.divider { height: 1px; background: var(--line); margin: 16px 0; }
+.note { color: var(--muted); font-size: .83rem; margin: 8px 0; }
+.auth { width: min(440px, 100%); margin: 8vh auto 0; }
+.auth .card { padding: 24px; }
+.auth h1 { margin: 0 0 4px; font-size: 1.55rem; font-weight: 600; }
+.footer { margin-top: 22px; text-align: center; color: var(--faint); font-size: .78rem; }
+.searchable[hidden] { display: none !important; }
+@media (max-width: 900px) {
+  .half, .third, .fourth, .span-8, .span-4 { grid-column: span 12; }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .file-grid, .key-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 600px) {
+  .wrap { padding: 12px 10px 38px; }
+  .card { padding: 14px; border-radius: 16px; }
+  .topbar { align-items: flex-start; }
+  .top-actions { width: 100%; justify-content: space-between; }
+  .tabs { border-radius: 13px; }
+  .tab { padding: 8px 11px; font-size: .86rem; }
+  .form-grid { grid-template-columns: 1fr; }
+  .stats { gap: 8px; }
+  .stat { padding: 10px 11px; border-radius: 12px; }
+  .stat .num { font-size: 1.15rem; }
+  .actions .btn, .file-actions .btn, .key-actions .btn { flex: 1 1 auto; }
+  body { font-size: 15px; }
+}
 """
 
 
@@ -394,6 +603,7 @@ def render_auth_page(title, subtitle, action, button, error="", confirm=False, f
         title=html.escape(title),
         subtitle=html.escape(subtitle),
         style=STYLE,
+        font_link=FONT_LINK,
         notices=notices,
         action=html.escape(action),
         autocomplete="new-password" if confirm else "current-password",
@@ -715,8 +925,11 @@ async def handle_index(request):
 
 async def handle_setup_get(request):
     base = _base_dir(request)
-    if load_auth_config(base) is not None:
-        raise web.HTTPFound(public_url(request, "/login"))
+    config = load_auth_config(base)
+    if config is not None:
+        raise web.HTTPFound(
+            public_url(request, "/" if auth_is_disabled(config) else "/login")
+        )
     return web.Response(
         text=render_auth_page(
             "إنشاء كلمة المرور",
@@ -732,8 +945,11 @@ async def handle_setup_get(request):
 
 async def handle_setup_post(request):
     base = _base_dir(request)
-    if load_auth_config(base) is not None:
-        raise web.HTTPFound(public_url(request, "/login"))
+    config = load_auth_config(base)
+    if config is not None:
+        raise web.HTTPFound(
+            public_url(request, "/" if auth_is_disabled(config) else "/login")
+        )
     data = await request.post()
     password = str(data.get("password") or "")
     confirm = str(data.get("confirm") or "")
@@ -768,8 +984,11 @@ async def handle_setup_post(request):
 
 async def handle_login_get(request):
     base = _base_dir(request)
-    if load_auth_config(base) is None:
+    config = load_auth_config(base)
+    if config is None:
         raise web.HTTPFound(public_url(request, "/setup"))
+    if auth_is_disabled(config):
+        raise web.HTTPFound(public_url(request, "/"))
     return web.Response(
         text=render_auth_page(
             "تسجيل الدخول",
@@ -783,8 +1002,11 @@ async def handle_login_get(request):
 
 async def handle_login_post(request):
     base = _base_dir(request)
-    if load_auth_config(base) is None:
+    config = load_auth_config(base)
+    if config is None:
         raise web.HTTPFound(public_url(request, "/setup"))
+    if auth_is_disabled(config):
+        raise web.HTTPFound(public_url(request, "/"))
     remote = request.remote or "unknown"
     if _login_limited(request.app, remote):
         return web.Response(
@@ -1141,6 +1363,1065 @@ async def handle_download(request):
     return web.FileResponse(path, headers=headers)
 
 
+STATUS_BADGES = {
+    "active": ("ok", "نشط"),
+    "exhausted": ("warn", "مستنفد"),
+    "cooldown": ("warn", "تبريد مؤقت"),
+    "token_limit": ("warn", "حد التوكنز"),
+    "invalid": ("danger", "تالف"),
+    "disabled": ("danger", "معطّل"),
+}
+
+
+def _progress_info(progress):
+    if not isinstance(progress, dict):
+        return {"percent": 0, "done": 0, "total": 0, "label": "", "book": ""}
+    try:
+        done = int(progress.get("done", 0))
+        total = int(progress.get("total", 0))
+    except (TypeError, ValueError):
+        done, total = 0, 0
+    if total <= 0:
+        return {"percent": 0, "done": 0, "total": 0, "label": "", "book": ""}
+    done = max(0, min(done, total))
+    percent = int(done * 100 / total)
+    book = ""
+    try:
+        if int(progress.get("book_total", 1)) > 1:
+            book = f"الكتاب {int(progress.get('book_index', 1))}/{int(progress.get('book_total', 1))}"
+            if progress.get("book_name"):
+                book += f" · {progress.get('book_name')}"
+    except (TypeError, ValueError):
+        book = ""
+    return {
+        "percent": percent,
+        "done": done,
+        "total": total,
+        "label": f"{done}/{total} جزء · {percent}%",
+        "book": book,
+    }
+
+
+def _read_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, (dict, list)) else default
+    except (OSError, ValueError, TypeError):
+        return default
+
+
+def _atomic_json(path, data, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def collect_status_data(request):
+    """Rich status payload shared by pages and /api/status."""
+    bot_module = _bot(request)
+    base = _base_dir(request)
+    current_file, pending_files = bot_module.get_queue_snapshot()
+    current_item = getattr(bot_module, "_current_job", None)
+    current_progress = current_item.get("progress") if isinstance(current_item, dict) else None
+    wait_info = None
+    if not current_file and not pending_files:
+        state = bot_module.load_state(base)
+        current_rec = state.get("current")
+        if isinstance(current_rec, dict) and current_rec.get("file_name"):
+            current_file = current_rec.get("file_name")
+            current_item = current_rec
+            current_progress = current_rec.get("progress")
+        pending_state = [
+            item for item in state.get("queue", [])
+            if isinstance(item, dict) and item.get("file_name")
+        ]
+        pending_files = [item.get("file_name", "") for item in pending_state]
+    else:
+        state = bot_module.load_state(base)
+        pending_state = list(state.get("queue", []))
+        current_rec = state.get("current")
+        if isinstance(current_rec, dict) and not current_progress:
+            current_progress = current_rec.get("progress")
+    if current_file:
+        try:
+            wait_info = bot_module.load_key_wait_info(base)
+        except Exception:
+            wait_info = None
+    completed = len(bot_module.list_available_files(base, download_base_url=""))
+    queue_text = bot_module.build_queue_status_message(
+        current_file, pending_files, completed, current_progress, wait_info
+    )
+    keys_text = bot_module.build_keys_message(base)
+    try:
+        keys_info = bot_module.collect_keys_status(base)
+    except Exception:
+        keys_info = None
+    manager = bot_module.get_archive_manager()
+    archive_text = manager.build_status_section()
+    archive_active = bool(manager.has_active())
+    entries = bot_module.list_available_files(base)
+    files = []
+    output_dir = os.path.join(base, bot_module.OUTPUT_ROOT_NAME)
+    for entry in entries:
+        output = str(entry.get("output") or "").replace("\\", "/").lstrip("/")
+        abs_path = os.path.join(base, *[p for p in output.split("/") if p])
+        in_output = False
+        try:
+            in_output = os.path.commonpath(
+                [os.path.realpath(abs_path), os.path.realpath(output_dir)]
+            ) == os.path.realpath(output_dir)
+        except (ValueError, OSError):
+            in_output = False
+        download_url = ""
+        if in_output and os.path.isfile(abs_path):
+            download_url = public_url(request, "/download/" + quote(output, safe="/"))
+        ext = os.path.splitext(output)[1].lower().lstrip(".") or "file"
+        files.append({
+            "name": os.path.basename(output),
+            "output": output,
+            "size": int(entry.get("size") or 0),
+            "size_text": _format_size(entry.get("size")),
+            "view_url": download_url,
+            "external_url": str(entry.get("download_url") or ""),
+            "can_archive": in_output and os.path.isfile(abs_path),
+            "ext": ext.upper(),
+        })
+
+    # Pending metadata (priority / paused flags where available).
+    metadata = {}
+    try:
+        for item in list(bot_module.queue_runtime_items()) + list(bot_module.paused_runtime_items()):
+            if isinstance(item, dict) and item.get("file_name"):
+                metadata[item["file_name"]] = item
+    except Exception:
+        pass
+    for item in pending_state:
+        if isinstance(item, dict) and item.get("file_name"):
+            metadata.setdefault(item["file_name"], item)
+    pending_items = []
+    for name in pending_files:
+        info = metadata.get(name) or {}
+        pending_items.append({
+            "name": name,
+            "priority": bool(info.get("priority")),
+            "translate": bool(info.get("translate")),
+            "direct_mp3": bool(info.get("direct_mp3")),
+            "size_text": _format_size(info.get("size") or info.get("upload_size") or 0),
+        })
+    progress = _progress_info(current_progress)
+    current_meta = current_item if isinstance(current_item, dict) else {}
+    current_job = None
+    if current_file:
+        current_job = {
+            "name": current_file,
+            "size_text": _format_size(current_meta.get("size") or current_meta.get("upload_size") or 0),
+            "priority": bool(current_meta.get("priority")),
+            "translate": bool(current_meta.get("translate")),
+            "direct_mp3": bool(current_meta.get("direct_mp3")),
+            "progress": progress,
+        }
+    return {
+        "queue": {
+            "current": current_file,
+            "pending": pending_files,
+            "progress": current_progress,
+            "busy": bool(bot_module.is_bot_busy()),
+            "text": queue_text,
+            "current_job": current_job,
+            "pending_items": pending_items,
+            "wait": wait_info if isinstance(wait_info, dict) else None,
+        },
+        "keys": {"text": keys_text, "info": keys_info},
+        "archive": {
+            "text": archive_text,
+            "active": archive_active,
+            "configured": bot_module.archive_uploader.config_has_credentials(
+                bot_module.archive_uploader.load_config(base)
+            ),
+        },
+        "files": files,
+    }
+
+
+def _flash_html(session):
+    return _notices_html(_pop_flash(session))
+
+
+def _nav_html(prefix, active, csrf):
+    items = [
+        ("dashboard", "/", "🏠 الرئيسية"),
+        ("files", "/files", "📁 الملفات"),
+        ("keys", "/keys", "🔑 المفاتيح"),
+        ("settings", "/settings", "⚙️ الإعدادات"),
+    ]
+    links = "".join(
+        f'<a class="tab{" active" if key == active else ""}" href="{prefix}{path}">{label}</a>'
+        for key, path, label in items
+    )
+    return (
+        '<header class="topbar">'
+        '<div><div class="brand"><span class="logo">v</span><span>voxy</span></div>'
+        '<div class="sub">تحويل النصوص والمقالات إلى صوت</div></div>'
+        f'<div class="top-actions"><nav class="tabs" aria-label="التنقل">{links}</nav>'
+        f'<form method="post" action="{prefix}/logout">'
+        f'<input type="hidden" name="csrf" value="{csrf}">'
+        '<button class="btn small" type="submit">خروج</button></form></div></header>'
+    )
+
+
+def _page_shell(title, prefix, active, csrf, body, script=""):
+    return f"""<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>{html.escape(title)} · voxy</title>
+{FONT_LINK}
+<style>{STYLE}</style>
+</head>
+<body>
+<div class="wrap">
+  {_nav_html(prefix, active, csrf)}
+  {body}
+  <div class="footer">voxy · واجهة ويب خفيفة ومتصلة بنفس قائمة المعالجة</div>
+</div>
+{script}
+</body>
+</html>"""
+
+
+def _file_card_html(item, idx, prefix, csrf, checkbox=True, removable=True):
+    name = html.escape(item["name"])
+    output = html.escape(item["output"])
+    url = html.escape(item.get("view_url") or "")
+    external = html.escape(item.get("external_url") or "")
+    ext = html.escape(item.get("ext") or "FILE")
+    icon = "🎵" if ext == "MP3" else "🗜️" if ext == "ZIP" else "📄"
+    links = []
+    if url:
+        links.append(f'<a class="btn small primary" href="{url}">تحميل</a>')
+    if external:
+        links.append(
+            f'<a class="btn small" href="{external}" target="_blank" rel="noopener">رابط خارجي</a>'
+        )
+    check = ""
+    if checkbox and item.get("can_archive"):
+        check = (
+            '<label class="check"><input type="checkbox" name="files" '
+            f'value="{output}"> اختيار</label>'
+        )
+    return (
+        f'<article class="file-card searchable" data-name="{name.lower()}" data-ext="{ext.lower()}">'
+        f'<div class="file-top"><div class="file-icon">{icon}</div>'
+        f'<div class="file-info"><div class="file-name">{idx}. {name}</div>'
+        f'<div class="meta">{html.escape(item["size_text"])} · <span class="badge">{ext}</span></div>'
+        f'<div class="file-path">{html.escape(item["output"])}</div></div></div>'
+        f'<div class="file-actions">{check}<div class="row">{"".join(links)}</div></div>'
+        '</article>'
+    )
+
+
+def _files_markup(files, prefix, csrf, checkbox=True):
+    if not files:
+        return '<div class="empty">📂 لا توجد ملفات جاهزة للتحميل حالياً.</div>'
+    cards = "".join(
+        _file_card_html(item, idx, prefix, csrf, checkbox=checkbox)
+        for idx, item in enumerate(files, start=1)
+    )
+    return f'<div class="file-grid">{cards}</div>'
+
+
+def _queue_panel_html(queue, prefix, csrf):
+    current = queue.get("current_job")
+    wait = queue.get("wait") if isinstance(queue.get("wait"), dict) else None
+    pending = queue.get("pending_items") or []
+    if current:
+        prog = current.get("progress") or {}
+        percent = int(prog.get("percent") or 0)
+        badges = []
+        if current.get("priority"):
+            badges.append('<span class="badge warn">أولوية عاجلة</span>')
+        if current.get("translate"):
+            badges.append('<span class="badge info">ترجمة</span>')
+        if current.get("direct_mp3"):
+            badges.append('<span class="badge">MP3 مباشر</span>')
+        wait_html = ""
+        if wait and wait.get("reset_text"):
+            wait_html = (
+                '<div class="wait-banner" id="queue-wait-banner">⏸️ لا توجد مفاتيح متاحة حاليًا · '
+                f'التجديد {html.escape(str(wait.get("reset_text") or ""))} '
+                f'(متبقي {html.escape(str(wait.get("remaining_text") or ""))})</div>'
+            )
+        current_html = (
+            '<div class="queue-current" id="queue-current-card">'
+            f'<div class="queue-title"><div class="queue-file" id="queue-current-name">{html.escape(current["name"])}</div>'
+            f'<div class="row">{"".join(badges)}</div></div>'
+            f'<div class="meta" id="queue-current-meta">{html.escape(current.get("size_text") or "")}'
+            f'{" · " + html.escape(prog.get("book") or "") if prog.get("book") else ""}</div>'
+            '<div class="progress-track" id="queue-progress"><div class="progress-bar" id="queue-progress-bar" '
+            f'style="width:{percent}%"></div></div>'
+            f'<div class="progress-label" id="queue-progress-label">{html.escape(prog.get("label") or "بدء المعالجة...")}</div>'
+            f'{wait_html}</div>'
+        )
+    else:
+        current_html = (
+            '<div class="empty" id="queue-current-card">✅ لا توجد عملية قيد المعالجة حالياً.'
+            '<div class="progress-track" id="queue-progress" hidden>'
+            '<div class="progress-bar" id="queue-progress-bar" style="width:0%"></div></div></div>'
+        )
+    if pending:
+        items = "".join(
+            '<li class="pending-item">'
+            f'<span class="pending-name">{idx}. {html.escape(item["name"])}</span>'
+            '<span class="row">'
+            + ('<span class="badge warn">أولوية</span>' if item.get("priority") else "")
+            + ('<span class="badge info">ترجمة</span>' if item.get("translate") else "")
+            + (f'<span class="meta">{html.escape(item["size_text"])}</span>' if item.get("size_text") not in ("", "0 B") else "")
+            + "</span></li>"
+            for idx, item in enumerate(pending, start=1 if not current else 2)
+        )
+        pending_html = f'<ul class="pending-list" id="queue-pending-list">{items}</ul>'
+    else:
+        pending_html = '<div class="empty" id="queue-pending-empty">📭 لا توجد ملفات في الانتظار.</div>'
+    return f'<div class="queue-panel">{current_html}{pending_html}</div>'
+
+
+def render_dashboard(request, session):
+    base = _base_dir(request)
+    data = collect_status_data(request)
+    prefix = html.escape(request_prefix(request))
+    csrf = html.escape(str(session.get("csrf") or ""))
+    queue = data["queue"]
+    keys = data["keys"]
+    keys_info = keys.get("info") or {}
+    files = data["files"]
+    archive = data["archive"]
+    auth_disabled_banner = ""
+    if auth_is_disabled(load_auth_config(base)):
+        auth_disabled_banner = (
+            '<div class="notice">🔓 كلمة مرور الواجهة معطلة حالياً. '
+            'يمكنك تفعيلها من تبويب الإعدادات ← الأمان.</div>'
+        )
+    key_active = keys_info.get("active", "—")
+    key_total = keys_info.get("total", "—")
+    stats = (
+        '<div class="stats">'
+        f'<div class="stat"><div class="num">{len(files)}</div><div class="lbl">ملفات جاهزة</div></div>'
+        f'<div class="stat"><div class="num">{len(queue.get("pending") or [])}</div><div class="lbl">في الانتظار</div></div>'
+        f'<div class="stat"><div class="num">{key_active}/{key_total}</div><div class="lbl">مفاتيح نشطة</div></div>'
+        f'<div class="stat"><div class="num">{"نشط" if archive.get("active") else "—"}</div><div class="lbl">رفع Archive.org</div></div>'
+        '</div>'
+    )
+    archive_html = ""
+    if archive.get("active") or archive.get("text"):
+        archive_html = (
+            '<section class="card"><div class="section-head"><h2>☁️ رفع Archive.org</h2>'
+            f'<form method="post" action="{prefix}/archive/cancel">'
+            f'<input type="hidden" name="csrf" value="{csrf}">'
+            '<input type="hidden" name="batch_id" value="">'
+            '<button class="btn danger small" type="submit">إلغاء الرفع</button></form></div>'
+            f'<pre class="status" id="archive-status">{html.escape(archive.get("text") or "")}</pre></section>'
+        )
+    else:
+        archive_html = (
+            f'<pre class="sr-only" id="archive-status">{html.escape(archive.get("text") or "لا يوجد رفع نشط حالياً.")}</pre>'
+        )
+    file_preview = _files_markup(files[:4], prefix, csrf, checkbox=False)
+    body = f"""
+  {_flash_html(session)}
+  {auth_disabled_banner}
+  {stats}
+  <div class="grid">
+    <section class="card half">
+      <h2>📤 رفع ملف</h2>
+      <form method="post" action="{prefix}/upload" enctype="multipart/form-data">
+        <input type="hidden" name="csrf" value="{csrf}">
+        <label class="field">ملف .txt أو .zip
+          <input type="file" name="file" accept=".txt,.zip" required>
+        </label>
+        <label class="check"><input type="checkbox" name="translate" value="1"> ترجمة المحتوى إلى العربية</label>
+        <div class="actions"><button class="btn primary block" type="submit">رفع وبدء المعالجة</button></div>
+      </form>
+    </section>
+
+    <section class="card half">
+      <h2>🔗 إضافة روابط مقالات</h2>
+      <form method="post" action="{prefix}/urls">
+        <input type="hidden" name="csrf" value="{csrf}">
+        <label class="field">روابط http(s) مفصولة بفاصلة أو مسافة
+          <textarea name="urls" placeholder="https://example.com/article" required></textarea>
+        </label>
+        <div class="row">
+          <label class="check"><input type="checkbox" name="translate" value="1"> ترجمة</label>
+          <label class="check"><input type="checkbox" name="priority" value="1"> أولوية عاجلة (now)</label>
+        </div>
+        <div class="actions"><button class="btn primary block" type="submit">استخراج وإضافة</button></div>
+      </form>
+    </section>
+
+    <section class="card span-8">
+      <div class="section-head"><h2>📋 قائمة الانتظار</h2>
+        <div class="row">
+          <form method="post" action="{prefix}/clear">
+            <input type="hidden" name="csrf" value="{csrf}">
+            <button class="btn small" type="submit">مسح المنتظرين</button>
+          </form>
+          <form method="post" action="{prefix}/zip">
+            <input type="hidden" name="csrf" value="{csrf}">
+            <button class="btn small" type="submit">🗜️ تجميع MP3</button>
+          </form>
+          <form method="post" action="{prefix}/clean">
+            <input type="hidden" name="csrf" value="{csrf}">
+            <button class="btn danger small" type="submit">🧹 تنظيف</button>
+          </form>
+        </div>
+      </div>
+      <pre class="sr-only" id="queue-status">{html.escape(queue["text"])}</pre>
+      {_queue_panel_html(queue, prefix, csrf)}
+    </section>
+
+    <section class="card span-4">
+      <div class="section-head"><h2>🔑 المفاتيح</h2>
+        <a class="btn small" href="{prefix}/keys">إدارة</a></div>
+      <pre class="sr-only" id="keys-status">{html.escape(keys["text"])}</pre>
+      <p class="note">حالة مختصرة من <code>api_keys.json</code> و<code>db.json</code>.</p>
+      <div class="row">
+        <span class="badge ok">نشط {html.escape(str(keys_info.get("active", "—")))}</span>
+        <span class="badge warn">مؤقت {html.escape(str(keys_info.get("temporary_unavailable", "—")))}</span>
+        <span class="badge danger">تالف {html.escape(str(keys_info.get("invalid_dead", "—")))}</span>
+      </div>
+      <div class="actions"><a class="btn small block" href="{prefix}/keys">عرض كل المفاتيح</a></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head"><h2>📁 أحدث الملفات</h2>
+        <a class="btn small" href="{prefix}/files">عرض الكل</a></div>
+      {file_preview}
+    </section>
+    {archive_html}
+  </div>
+"""
+    script = f"""<script>
+(function () {{
+  const queueStatusEl = document.getElementById("queue-status");
+  const keysStatusEl = document.getElementById("keys-status");
+  const archiveEl = document.getElementById("archive-status");
+  const pendingList = document.getElementById("queue-pending-list");
+  const pendingEmpty = document.getElementById("queue-pending-empty");
+  let wasBusy = {str(bool(queue["busy"])).lower()};
+  let lastFiles = {len(files)};
+  function esc(value) {{
+    const div = document.createElement("div");
+    div.textContent = value == null ? "" : String(value);
+    return div.innerHTML;
+  }}
+  function drawQueue(queue) {{
+    if (queueStatusEl) queueStatusEl.textContent = queue.text || "";
+    const current = queue.current_job;
+    const card = document.getElementById("queue-current-card");
+    const wrap = card ? card.parentElement : null;
+    if (current && wrap) {{
+      const prog = current.progress || {{}};
+      let cur = document.getElementById("queue-current-card");
+      if (!cur || !cur.classList.contains("queue-current")) {{
+        wrap.innerHTML = '<div class="queue-current" id="queue-current-card"></div>' +
+          '<div id="queue-pending-slot"></div>';
+      }}
+      cur = document.getElementById("queue-current-card");
+      const badges = [];
+      if (current.priority) badges.push('<span class="badge warn">أولوية عاجلة</span>');
+      if (current.translate) badges.push('<span class="badge info">ترجمة</span>');
+      if (current.direct_mp3) badges.push('<span class="badge">MP3 مباشر</span>');
+      let waitHtml = "";
+      if (queue.wait && queue.wait.reset_text) {{
+        waitHtml = '<div class="wait-banner" id="queue-wait-banner">⏸️ لا توجد مفاتيح متاحة حاليًا · التجديد ' +
+          esc(queue.wait.reset_text) + ' (متبقي ' + esc(queue.wait.remaining_text || "") + ')</div>';
+      }}
+      cur.innerHTML = '<div class="queue-title"><div class="queue-file" id="queue-current-name">' +
+        esc(current.name) + '</div><div class="row">' + badges.join("") + '</div></div>' +
+        '<div class="meta" id="queue-current-meta">' + esc((current.size_text || "") +
+        (prog.book ? " · " + prog.book : "")) + '</div>' +
+        '<div class="progress-track"><div class="progress-bar" id="queue-progress-bar" style="width:' +
+        (Number(prog.percent) || 0) + '%"></div></div>' +
+        '<div class="progress-label" id="queue-progress-label">' + esc(prog.label || "بدء المعالجة...") + '</div>' + waitHtml;
+    }} else if (wrap) {{
+      wrap.innerHTML = '<div class="empty" id="queue-current-card">✅ لا توجد عملية قيد المعالجة حالياً.</div>' +
+        '<div id="queue-pending-slot"></div>';
+    }}
+    const slot = document.getElementById("queue-pending-slot") || wrap;
+    if (!slot) return;
+    const items = queue.pending_items || [];
+    let list = document.getElementById("queue-pending-list");
+    if (!list && items.length && wrap) {{
+      list = document.createElement("ul");
+      list.className = "pending-list";
+      list.id = "queue-pending-list";
+      wrap.appendChild(list);
+    }}
+    if (list) {{
+      if (!items.length) {{
+        list.remove();
+      }} else {{
+        list.innerHTML = items.map(function (item, i) {{
+          let extra = "";
+          if (item.priority) extra += '<span class="badge warn">أولوية</span>';
+          if (item.translate) extra += '<span class="badge info">ترجمة</span>';
+          if (item.size_text && item.size_text !== "0 B") extra += '<span class="meta">' + esc(item.size_text) + '</span>';
+          return '<li class="pending-item"><span class="pending-name">' + (i + 1) + '. ' +
+            esc(item.name) + '</span><span class="row">' + extra + '</span></li>';
+        }}).join("");
+      }}
+    }}
+    let empty = document.getElementById("queue-pending-empty");
+    if (!items.length) {{
+      if (!empty && wrap) {{
+        empty = document.createElement("div");
+        empty.className = "empty";
+        empty.id = "queue-pending-empty";
+        empty.textContent = "📭 لا توجد ملفات في الانتظار.";
+        wrap.appendChild(empty);
+      }}
+    }} else if (empty) {{
+      empty.remove();
+    }}
+  }}
+  async function refresh() {{
+    try {{
+      const res = await fetch("{prefix}/api/status", {{cache: "no-store"}});
+      if (!res.ok) return;
+      const data = await res.json();
+      drawQueue(data.queue || {{}});
+      if (keysStatusEl) keysStatusEl.textContent = (data.keys && data.keys.text) || "";
+      if (archiveEl && data.archive) archiveEl.textContent = data.archive.text || "لا يوجد رفع نشط حالياً.";
+      const busy = !!(data.queue && data.queue.busy);
+      if (wasBusy && !busy && (data.files || []).length !== lastFiles) {{
+        window.location.reload();
+        return;
+      }}
+      wasBusy = busy;
+      lastFiles = (data.files || []).length;
+    }} catch (e) {{}}
+  }}
+  setInterval(refresh, 2500);
+}})();
+</script>"""
+    return _page_shell("لوحة التحكم", prefix, "dashboard", csrf, body, script)
+
+
+def render_files_page(request, session):
+    data = collect_status_data(request)
+    prefix = html.escape(request_prefix(request))
+    csrf = html.escape(str(session.get("csrf") or ""))
+    files = data["files"]
+    count_mp3 = sum(1 for f in files if f.get("ext") == "MP3")
+    count_zip = sum(1 for f in files if f.get("ext") == "ZIP")
+    body = f"""
+  {_flash_html(session)}
+  <div class="stats">
+    <div class="stat"><div class="num">{len(files)}</div><div class="lbl">إجمالي الملفات</div></div>
+    <div class="stat"><div class="num">{count_mp3}</div><div class="lbl">ملفات MP3</div></div>
+    <div class="stat"><div class="num">{count_zip}</div><div class="lbl">ملفات ZIP</div></div>
+    <div class="stat"><div class="num">{"مشغول" if data["queue"]["busy"] else "جاهز"}</div><div class="lbl">حالة المعالجة</div></div>
+  </div>
+  <section class="card">
+    <div class="section-head">
+      <h2>📁 الملفات الجاهزة</h2>
+      <input class="search-box" id="file-search" type="search" placeholder="ابحث باسم الملف..." data-file-search aria-label="بحث في الملفات">
+    </div>
+    <form method="post" action="{prefix}/archive/upload" id="archive-form">
+      <input type="hidden" name="csrf" value="{csrf}">
+      {_files_markup(files, prefix, csrf, checkbox=True)}
+      <div class="actions row between">
+        <span class="note">اختر ملفات ثم ارفعها إلى Archive.org من إعدادات Archive أو من هنا.</span>
+        <div class="row">
+          <button class="btn primary" type="submit">☁️ رفع المختار إلى Archive.org</button>
+        </div>
+      </div>
+    </form>
+  </section>
+"""
+    script = """<script>
+(function () {
+  const input = document.getElementById("file-search");
+  if (!input) return;
+  input.addEventListener("input", function () {
+    const q = input.value.trim().toLowerCase();
+    document.querySelectorAll(".file-card.searchable").forEach(function (card) {
+      card.hidden = !!q && (card.getAttribute("data-name") || "").indexOf(q) === -1;
+    });
+  });
+})();
+</script>"""
+    return _page_shell("الملفات", prefix, "files", csrf, body, script)
+
+
+def render_keys_page(request, session):
+    base = _base_dir(request)
+    data = collect_status_data(request)
+    prefix = html.escape(request_prefix(request))
+    csrf = html.escape(str(session.get("csrf") or ""))
+    info = data["keys"].get("info")
+    busy = data["queue"]["busy"]
+    key_cards = []
+    if isinstance(info, dict):
+        for item in info.get("keys") or []:
+            status = item.get("status", "active")
+            cls, label = STATUS_BADGES.get(status, ("", status))
+            idx = item.get("index")
+            fp = item.get("fingerprint") or ""
+            disabled = bool(item.get("disabled"))
+            until_text = item.get("until_text") or ""
+            reason = item.get("reason") or ""
+            actions = (
+                f'<form method="post" action="{prefix}/keys/reset">'
+                f'<input type="hidden" name="csrf" value="{csrf}">'
+                f'<input type="hidden" name="index" value="{idx}">'
+                '<button class="btn small" type="submit">إعادة تعيين الحالة</button></form>'
+                f'<form method="post" action="{prefix}/keys/toggle">'
+                f'<input type="hidden" name="csrf" value="{csrf}">'
+                f'<input type="hidden" name="index" value="{idx}">'
+                '<button class="btn small" type="submit">'
+                + ("تفعيل" if disabled else "تعطيل") + "</button></form>"
+            )
+            key_cards.append(
+                '<article class="key-card">'
+                f'<div class="key-head"><strong>مفتاح #{idx}</strong>'
+                f'<span class="badge {cls}">{html.escape(label)}</span></div>'
+                f'<div class="meta">المعرّف: <span class="mono">{html.escape(fp[:8])}</span>'
+                f'{(" · " + html.escape(reason)) if reason else ""}</div>'
+                '<div class="key-stats">'
+                f'<span>طلبات اليوم: {html.escape(str(item.get("requests_today", 0)))}</span>'
+                f'<span>توكنز اليوم: {html.escape(str(item.get("tokens_today", 0)))}</span>'
+                '</div>'
+                + (f'<div class="note">التجديد: {html.escape(until_text)}</div>' if until_text else "")
+                + f'<div class="key-actions">{actions}</div></article>'
+            )
+    key_cards_html = "".join(key_cards)
+    summary = (
+        f'<div class="stats">'
+        f'<div class="stat"><div class="num">{html.escape(str(info.get("total", 0)) if info else "0")}</div><div class="lbl">إجمالي المفاتيح</div></div>'
+        f'<div class="stat"><div class="num">{html.escape(str(info.get("active", 0)) if info else "0")}</div><div class="lbl">نشطة</div></div>'
+        f'<div class="stat"><div class="num">{html.escape(str(info.get("temporary_unavailable", 0)) if info else "0")}</div><div class="lbl">مؤقتة / معطلة</div></div>'
+        f'<div class="stat"><div class="num">{html.escape(str(info.get("invalid_dead", 0)) if info else "0")}</div><div class="lbl">تالفة</div></div>'
+        '</div>'
+    )
+    body = f"""
+  {_flash_html(session)}
+  {summary}
+  <p class="note">{html.escape(data["keys"].get("text") or "")}</p>
+  {'<div class="notice">⏳ لا يمكن تعديل المفاتيح أثناء وجود عملية معالجة. انتظر انتهاء العمل الحالي.</div>' if busy else ''}
+  <section class="card">
+    <div class="section-head"><h2>🔑 حالة المفاتيح</h2>
+      <span class="badge">لا تُعرض المفاتيح الخام أبداً</span></div>
+    {('<div class="key-grid">' + key_cards_html + '</div>') if key_cards_html else '<div class="empty">⚠️ تعذر قراءة قائمة المفاتيح أو لا توجد مفاتيح.</div>'}
+  </section>
+  <section class="card" style="margin-top:16px">
+    <h2>✏️ استبدال قائمة المفاتيح</h2>
+    <p class="note">ألصق المفاتيح الجديدة (مفتاح في كل سطر). سيتم استبدال القائمة الحالية بالكامل وحفظ الملف بصلاحيات خاصة. لا تُعرض المفاتيح الحالية هنا.</p>
+    <form method="post" action="{prefix}/keys/replace">
+      <input type="hidden" name="csrf" value="{csrf}">
+      <label class="field">المفاتيح الجديدة
+        <textarea name="keys" dir="ltr" placeholder="AIza...&#10;AIza..." required {'disabled' if busy else ''}></textarea>
+      </label>
+      <div class="actions"><button class="btn primary" type="submit" {'disabled' if busy else ''}>حفظ المفاتيح الجديدة</button></div>
+    </form>
+  </section>
+"""
+    return _page_shell("المفاتيح", prefix, "keys", csrf, body)
+
+
+def _load_telegram_file(base):
+    cfg = _read_json(os.path.join(base, "telegram.json"), {})
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def render_settings_page(request, session):
+    base = _base_dir(request)
+    prefix = html.escape(request_prefix(request))
+    csrf = html.escape(str(session.get("csrf") or ""))
+    archive_cfg = _bot(request).archive_uploader.load_config(base)
+    archive_configured = _bot(request).archive_uploader.config_has_credentials(archive_cfg)
+    tg_cfg = _load_telegram_file(base)
+    tg_token_configured = bool(str(tg_cfg.get("bot_token") or "").strip())
+    tg_chat = html.escape(str(tg_cfg.get("chat_id") or ""))
+    tg_download = html.escape(str(tg_cfg.get("download_base_url") or ""))
+    auth_cfg = load_auth_config(base)
+    auth_disabled = auth_is_disabled(auth_cfg)
+
+    def val(name):
+        return html.escape(str(archive_cfg.get(name) or ""))
+
+    archive_badge = '<span class="badge ok">مضبوط</span>' if archive_configured else '<span class="badge warn">غير مضبوط</span>'
+    tg_badge = '<span class="badge ok">التوكن محفوظ</span>' if tg_token_configured else '<span class="badge warn">التوكن غير محفوظ</span>'
+    security_badge = '<span class="badge danger">كلمة المرور معطلة</span>' if auth_disabled else '<span class="badge ok">الحماية مفعّلة</span>'
+    current_field = (
+        '<label class="field">كلمة المرور الحالية'
+        '<input type="password" name="current_password" autocomplete="current-password" required></label>'
+        if not auth_disabled else ""
+    )
+    body = f"""
+  {_flash_html(session)}
+  <div class="subnav" role="tablist">
+    <button class="subtab active" type="button" data-settings-tab="archive">☁️ Archive.org</button>
+    <button class="subtab" type="button" data-settings-tab="telegram">🤖 بوت تيليجرام</button>
+    <button class="subtab" type="button" data-settings-tab="security">🔒 الأمان</button>
+  </div>
+
+  <section class="card settings-panel" data-settings-panel="archive">
+    <div class="section-head"><h2>☁️ إعدادات Archive.org</h2>{archive_badge}</div>
+    <p class="note">تُحفظ المفاتيح والبيانات في <code>archive_config.json</code> بصلاحيات 600 ولا تظهر مرة أخرى بعد الحفظ.</p>
+    <form method="post" action="{prefix}/settings/archive">
+      <input type="hidden" name="csrf" value="{csrf}">
+      <div class="form-grid">
+        <label class="field">Access Key
+          <input type="password" name="access_key" autocomplete="off" placeholder="اتركه فارغًا للإبقاء على الحالي">
+        </label>
+        <label class="field">Secret Key
+          <input type="password" name="secret_key" autocomplete="off" placeholder="اتركه فارغًا للإبقاء على الحالي">
+        </label>
+        <label class="field">المجموعة الافتراضية (collection)
+          <input type="text" name="default_collection" value="{val('default_collection')}" dir="ltr">
+        </label>
+        <label class="field">المنشئ الافتراضي (creator)
+          <input type="text" name="default_creator" value="{val('default_creator')}">
+        </label>
+        <label class="field">اللغة (language)
+          <input type="text" name="default_language" value="{val('default_language')}" dir="ltr">
+        </label>
+        <label class="field">الموضوع (subject)
+          <input type="text" name="default_subject" value="{val('default_subject')}">
+        </label>
+      </div>
+      <label class="field">قالب الوصف (description_template)
+        <input type="text" name="description_template" value="{val('description_template')}">
+      </label>
+      <div class="actions"><button class="btn primary" type="submit">حفظ إعدادات Archive.org</button></div>
+    </form>
+  </section>
+
+  <section class="card settings-panel" data-settings-panel="telegram" hidden>
+    <div class="section-head"><h2>🤖 إعدادات بوت تيليجرام</h2>{tg_badge}</div>
+    <p class="note">التوكن لا يُعرض أبداً. تغيير التوكن يحتاج إعادة تشغيل البوت من PM2 ليعمل، بينما يُطبق chat_id ورابط التحميل فوراً.</p>
+    <form method="post" action="{prefix}/settings/telegram">
+      <input type="hidden" name="csrf" value="{csrf}">
+      <div class="form-grid">
+        <label class="field">Bot Token
+          <input type="password" name="bot_token" autocomplete="off" placeholder="اتركه فارغًا للإبقاء على التوكن الحالي">
+        </label>
+        <label class="field">Chat ID
+          <input type="text" name="chat_id" value="{tg_chat}" dir="ltr">
+        </label>
+      </div>
+      <label class="field">رابط التحميل الأساسي (download_base_url)
+        <input type="text" name="download_base_url" value="{tg_download}" dir="ltr" placeholder="https://example.com/downloads">
+      </label>
+      <div class="actions"><button class="btn primary" type="submit">حفظ إعدادات تيليجرام</button></div>
+    </form>
+  </section>
+
+  <section class="card settings-panel" data-settings-panel="security" hidden>
+    <div class="section-head"><h2>🔒 إعدادات الأمان</h2>{security_badge}</div>
+    <p class="note">تُحفظ كلمة المرور كبصمة PBKDF2 مع ملح عشوائي في <code>web_auth.json</code> ولا تُخزن كنص صريح.</p>
+    <form method="post" action="{prefix}/settings/security/password">
+      <input type="hidden" name="csrf" value="{csrf}">
+      {current_field}
+      <div class="form-grid">
+        <label class="field">كلمة المرور الجديدة
+          <input type="password" name="new_password" autocomplete="new-password" minlength="8" required></label>
+        <label class="field">تأكيد كلمة المرور الجديدة
+          <input type="password" name="confirm_password" autocomplete="new-password" minlength="8" required></label>
+      </div>
+      <div class="actions"><button class="btn primary" type="submit">تغيير كلمة المرور</button></div>
+    </form>
+    <div class="divider"></div>
+    <h3>تعطيل كلمة المرور</h3>
+    <p class="note">عند التعطيل يمكن فتح الواجهة بدون تسجيل دخول. يمكنك تفعيلها مجدداً بتعيين كلمة مرور جديدة من نفس الصفحة.</p>
+    {'<form method="post" action="' + prefix + '/settings/security/disable"><input type="hidden" name="csrf" value="' + csrf + '"><label class="field">كلمة المرور الحالية<input type="password" name="current_password" autocomplete="current-password" required></label><button class="btn danger" type="submit">تعطيل كلمة المرور</button></form>' if not auth_disabled else '<div class="empty">كلمة المرور معطلة حالياً.</div>'}
+  </section>
+"""
+    script = """<script>
+(function () {
+  const tabs = Array.from(document.querySelectorAll("[data-settings-tab]"));
+  const panels = Array.from(document.querySelectorAll("[data-settings-panel]"));
+  function show(name) {
+    tabs.forEach(function (tab) { tab.classList.toggle("active", tab.getAttribute("data-settings-tab") === name); });
+    panels.forEach(function (panel) { panel.hidden = panel.getAttribute("data-settings-panel") !== name; });
+  }
+  tabs.forEach(function (tab) {
+    tab.addEventListener("click", function () { show(tab.getAttribute("data-settings-tab")); });
+  });
+  if (window.location.hash) {
+    const wanted = window.location.hash.slice(1);
+    if (["archive", "telegram", "security"].indexOf(wanted) !== -1) show(wanted);
+  }
+})();
+</script>"""
+    return _page_shell("الإعدادات", prefix, "settings", csrf, body, script)
+
+
+def _save_archive_settings(request, data, session, base):
+    bot_module = _bot(request)
+    uploader = bot_module.archive_uploader
+    cfg = uploader.load_config(base)
+    access = str(data.get("access_key") or "").strip()
+    secret = str(data.get("secret_key") or "").strip()
+    if bool(access) != bool(secret):
+        _add_flash(session, "⚠️ أدخل access_key وsecret_key معاً أو اتركهما فارغين.", "err")
+        return False
+    if access and secret:
+        cfg["access_key"] = access
+        cfg["secret_key"] = secret
+    for field in (
+        "default_collection", "default_creator", "default_language",
+        "default_subject", "description_template",
+    ):
+        if field in data:
+            cfg[field] = str(data.get(field) or "").strip()
+    try:
+        uploader.save_config(cfg, base_dir=base)
+    except Exception as exc:
+        print(f"Archive settings save failed: {type(exc).__name__}")
+        _add_flash(session, "❌ تعذر حفظ إعدادات Archive.org.", "err")
+        return False
+    return True
+
+
+async def handle_files_page(request):
+    session = require_auth(request)
+    return web.Response(text=render_files_page(request, session), content_type="text/html")
+
+
+async def handle_keys_page(request):
+    session = require_auth(request)
+    return web.Response(text=render_keys_page(request, session), content_type="text/html")
+
+
+async def handle_settings_page(request):
+    session = require_auth(request)
+    return web.Response(text=render_settings_page(request, session), content_type="text/html")
+
+
+async def handle_settings_archive(request):
+    session = require_auth(request)
+    data = await require_csrf(request, session)
+    if _save_archive_settings(request, data, session, _base_dir(request)):
+        _add_flash(session, "✅ تم حفظ إعدادات Archive.org.", "ok")
+    raise web.HTTPSeeOther(public_url(request, "/settings#archive"))
+
+
+async def handle_settings_telegram(request):
+    session = require_auth(request)
+    data = await require_csrf(request, session)
+    bot_module = _bot(request)
+    base = _base_dir(request)
+    path = os.path.join(base, "telegram.json")
+    cfg = _load_telegram_file(base)
+    token = str(data.get("bot_token") or "").strip()
+    if token:
+        cfg["bot_token"] = token
+    if "chat_id" in data:
+        cfg["chat_id"] = str(data.get("chat_id") or "").strip()
+    if "download_base_url" in data:
+        cfg["download_base_url"] = str(data.get("download_base_url") or "").strip()
+    try:
+        _atomic_json(path, cfg, mode=0o600)
+    except Exception as exc:
+        print(f"Telegram settings save failed: {type(exc).__name__}")
+        _add_flash(session, "❌ تعذر حفظ إعدادات تيليجرام.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/settings#telegram"))
+    try:
+        bot_module.ALLOWED_CHAT_ID = str(cfg.get("chat_id") or "")
+        bot_module.DOWNLOAD_BASE_URL = str(cfg.get("download_base_url") or "")
+    except Exception:
+        pass
+    _add_flash(session, "✅ تم حفظ إعدادات تيليجرام. تغيير التوكن يحتاج إعادة تشغيل البوت.", "ok")
+    raise web.HTTPSeeOther(public_url(request, "/settings#telegram"))
+
+
+async def handle_settings_security_password(request):
+    session = require_auth(request)
+    data = await require_csrf(request, session)
+    base = _base_dir(request)
+    config = load_auth_config(base)
+    if config is None:
+        raise web.HTTPSeeOther(public_url(request, "/setup"))
+    disabled = auth_is_disabled(config)
+    if not disabled:
+        current = str(data.get("current_password") or "")
+        if not verify_password(current, config):
+            _add_flash(session, "⚠️ كلمة المرور الحالية غير صحيحة.", "err")
+            raise web.HTTPSeeOther(public_url(request, "/settings#security"))
+    new = str(data.get("new_password") or "")
+    confirm = str(data.get("confirm_password") or "")
+    if len(new) < MIN_PASSWORD_LENGTH:
+        _add_flash(session, f"⚠️ كلمة المرور الجديدة يجب أن تكون {MIN_PASSWORD_LENGTH} أحرف على الأقل.", "err")
+    elif len(new) > 256:
+        _add_flash(session, "⚠️ كلمة المرور طويلة جداً.", "err")
+    elif new != confirm:
+        _add_flash(session, "⚠️ كلمتا المرور الجديدتان غير متطابقتين.", "err")
+    else:
+        save_auth_config(new, base)
+        sessions = _get_sessions(request.app)
+        if disabled:
+            sessions.clear()
+            raise web.HTTPSeeOther(public_url(request, "/login"))
+        current_token = session.get("token")
+        for token in list(sessions):
+            if token != current_token:
+                sessions.pop(token, None)
+        _add_flash(session, "✅ تم تحديث كلمة المرور.", "ok")
+    raise web.HTTPSeeOther(public_url(request, "/settings#security"))
+
+
+async def handle_settings_security_disable(request):
+    session = require_auth(request)
+    data = await require_csrf(request, session)
+    base = _base_dir(request)
+    config = load_auth_config(base)
+    if config is None:
+        raise web.HTTPSeeOther(public_url(request, "/setup"))
+    if auth_is_disabled(config):
+        _add_flash(session, "كلمة المرور معطلة بالفعل.")
+        raise web.HTTPSeeOther(public_url(request, "/settings#security"))
+    if not verify_password(str(data.get("current_password") or ""), config):
+        _add_flash(session, "⚠️ كلمة المرور الحالية غير صحيحة.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/settings#security"))
+    save_auth_disabled(base)
+    sessions = _get_sessions(request.app)
+    current_token = session.get("token")
+    for token in list(sessions):
+        if token != current_token:
+            sessions.pop(token, None)
+    _add_flash(session, "✅ تم تعطيل كلمة المرور. يمكنك فتح الواجهة بدون تسجيل دخول.", "ok")
+    raise web.HTTPSeeOther(public_url(request, "/settings#security"))
+
+
+def _api_keys_file(base):
+    return os.path.join(base, "api_keys.json")
+
+
+def _load_api_keys_list(base):
+    data = _read_json(_api_keys_file(base), [])
+    keys = data.get("api_keys", []) if isinstance(data, dict) else data
+    if not isinstance(keys, list):
+        return []
+    return [str(k).strip() for k in keys if isinstance(k, str) and k.strip()]
+
+
+def _db_file(base):
+    return os.path.join(base, "db.json")
+
+
+def _load_db_file(base):
+    data = _read_json(_db_file(base), {})
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("settings", {})
+    data.setdefault("state", {})
+    data.setdefault("keys", {})
+    return data
+
+
+def _keys_busy(request):
+    bot_module = _bot(request)
+    try:
+        return bool(bot_module.is_bot_busy())
+    except Exception:
+        return False
+
+
+async def handle_keys_reset(request):
+    session = require_auth(request)
+    data = await require_csrf(request, session)
+    base = _base_dir(request)
+    if _keys_busy(request):
+        _add_flash(session, "⏳ لا يمكن تعديل المفاتيح أثناء وجود عملية معالجة.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    keys = _load_api_keys_list(base)
+    try:
+        index = int(str(data.get("index") or "0"))
+    except ValueError:
+        index = 0
+    if index < 1 or index > len(keys):
+        _add_flash(session, "⚠️ رقم المفتاح غير صالح.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    fingerprint = hashlib.sha256(keys[index - 1].encode("utf-8")).hexdigest()[:16]
+    db = _load_db_file(base)
+    rec = db["keys"].setdefault(fingerprint, {})
+    rec["invalid"] = False
+    rec["exhausted"] = False
+    rec["exhausted_date"] = ""
+    rec["exhausted_until"] = 0
+    rec["cooldown_until"] = 0
+    rec["rate_limit_count"] = 0
+    _atomic_json(_db_file(base), db)
+    _add_flash(session, f"✅ تمت إعادة تعيين حالة المفتاح #{index}.", "ok")
+    raise web.HTTPSeeOther(public_url(request, "/keys"))
+
+
+async def handle_keys_toggle(request):
+    session = require_auth(request)
+    data = await require_csrf(request, session)
+    base = _base_dir(request)
+    if _keys_busy(request):
+        _add_flash(session, "⏳ لا يمكن تعديل المفاتيح أثناء وجود عملية معالجة.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    keys = _load_api_keys_list(base)
+    try:
+        index = int(str(data.get("index") or "0"))
+    except ValueError:
+        index = 0
+    if index < 1 or index > len(keys):
+        _add_flash(session, "⚠️ رقم المفتاح غير صالح.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    fingerprint = hashlib.sha256(keys[index - 1].encode("utf-8")).hexdigest()[:16]
+    db = _load_db_file(base)
+    disabled = db["settings"].setdefault("disabled_key_fingerprints", [])
+    if not isinstance(disabled, list):
+        disabled = []
+        db["settings"]["disabled_key_fingerprints"] = disabled
+    if fingerprint in disabled:
+        disabled.remove(fingerprint)
+        msg = f"✅ تم تفعيل المفتاح #{index}."
+    else:
+        disabled.append(fingerprint)
+        msg = f"✅ تم تعطيل المفتاح #{index}."
+    _atomic_json(_db_file(base), db)
+    _add_flash(session, msg, "ok")
+    raise web.HTTPSeeOther(public_url(request, "/keys"))
+
+
+async def handle_keys_replace(request):
+    session = require_auth(request)
+    data = await require_csrf(request, session)
+    base = _base_dir(request)
+    if _keys_busy(request):
+        _add_flash(session, "⏳ لا يمكن تعديل المفاتيح أثناء وجود عملية معالجة.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    raw = str(data.get("keys") or "")
+    keys = [token for token in re.split(r"[\s,]+", raw.strip()) if token]
+    if not keys:
+        _add_flash(session, "⚠️ أدخل مفتاحاً واحداً على الأقل.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    if len(keys) > 500:
+        _add_flash(session, "⚠️ عدد المفاتيح كبير جداً.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    try:
+        _atomic_json(_api_keys_file(base), {"api_keys": keys}, mode=0o600)
+    except Exception as exc:
+        print(f"API keys save failed: {type(exc).__name__}")
+        _add_flash(session, "❌ تعذر حفظ المفاتيح.", "err")
+        raise web.HTTPSeeOther(public_url(request, "/keys"))
+    _add_flash(session, f"✅ تم حفظ {len(keys)} مفتاح. لن تظهر المفاتيح مرة أخرى في الواجهة.", "ok")
+    raise web.HTTPSeeOther(public_url(request, "/keys"))
+
+
 def create_app(bot_module, base_dir=None):
     """Create the aiohttp application bound to the shared bot core module."""
     base = os.path.abspath(base_dir or bot_module.BASE_DIR)
@@ -1154,6 +2435,16 @@ def create_app(bot_module, base_dir=None):
     app["voxy_sessions"] = {}
     app["voxy_login_failures"] = {}
     app.router.add_get("/", handle_index)
+    app.router.add_get("/files", handle_files_page)
+    app.router.add_get("/keys", handle_keys_page)
+    app.router.add_get("/settings", handle_settings_page)
+    app.router.add_post("/settings/archive", handle_settings_archive)
+    app.router.add_post("/settings/telegram", handle_settings_telegram)
+    app.router.add_post("/settings/security/password", handle_settings_security_password)
+    app.router.add_post("/settings/security/disable", handle_settings_security_disable)
+    app.router.add_post("/keys/reset", handle_keys_reset)
+    app.router.add_post("/keys/toggle", handle_keys_toggle)
+    app.router.add_post("/keys/replace", handle_keys_replace)
     app.router.add_get("/setup", handle_setup_get)
     app.router.add_post("/setup", handle_setup_post)
     app.router.add_get("/login", handle_login_get)

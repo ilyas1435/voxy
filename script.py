@@ -474,7 +474,14 @@ def get_key_record(db, key):
     return rec
 
 
+def is_key_disabled(key):
+    disabled = get_setting("disabled_key_fingerprints", []) or []
+    return isinstance(disabled, list) and key_fingerprint(key) in disabled
+
+
 def is_key_available(key):
+    if is_key_disabled(key):
+        return False
     rec = get_key_record(DB, key)
     if rec.get("invalid"):
         return False
@@ -693,6 +700,8 @@ def earliest_key_available_epoch():
     limit = get_setting("token_limit_per_key", 0) or 0
 
     for key in API_KEYS:
+        if is_key_disabled(key):
+            continue
         rec = get_key_record(DB, key)
         if rec.get("invalid"):
             continue

@@ -375,6 +375,8 @@ def collect_keys_status(base_dir=None, now_ts=None):
     today = pacific_today(now)
     settings = db.get("settings") if isinstance(db.get("settings"), dict) else {}
     token_limit = settings.get("token_limit_per_key", 0) or 0
+    disabled_raw = settings.get("disabled_key_fingerprints", [])
+    disabled_keys = set(disabled_raw) if isinstance(disabled_raw, list) else set()
     records = db.get("keys") if isinstance(db.get("keys"), dict) else {}
     reset_at = next_pacific_midnight_epoch(now)
 
@@ -422,6 +424,11 @@ def collect_keys_status(base_dir=None, now_ts=None):
                     status = "token_limit"
                     until = reset_at
                     reason = "بلغ حد التوكنز اليومي"
+        disabled = fp in disabled_keys
+        if disabled:
+            status = "disabled"
+            reason = "معطّل يدوياً من الواجهة"
+            until = None
         if status == "invalid":
             counts["invalid_dead"] += 1
         elif status == "active":
@@ -430,6 +437,8 @@ def collect_keys_status(base_dir=None, now_ts=None):
             counts["temporarily_unavailable"] += 1
         items.append({
             "index": index,
+            "fingerprint": fp,
+            "disabled": disabled,
             "status": status,
             "reason": reason,
             "until": until,
