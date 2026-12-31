@@ -83,6 +83,20 @@ def _load_translator():
 translator = _load_translator()
 
 
+def _load_web_module():
+    """Load the optional aiohttp web UI module from the bot directory."""
+    path = os.path.join(BASE_DIR, "web.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("voxy_web", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["voxy_web"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def caption_wants_translate(text):
     if translator is not None:
         return bool(translator.parse_translate_flag(text)[1])
@@ -108,6 +122,7 @@ UNSUPPORTED_TEXT = "⚠️ أرسل ملف .txt أو .zip أو رابط مقال
 
 _processing_lock = None
 _running_tasks = set()
+_web_runner = None
 _job_queue = None
 _worker_task = None
 _current_job = None
@@ -2154,7 +2169,7 @@ async def handle_message(update, context):
 
 
 def main():
-    global BOT_TOKEN, ALLOWED_CHAT_ID, DOWNLOAD_BASE_URL
+    global BOT_TOKEN, ALLOWED_CHAT_ID, DOWNLOAD_BASE_URL, _web_runner
     if Application is None or MessageHandler is None or filters is None:
         print("Error: python-telegram-bot is not installed. Run: pip install python-telegram-bot")
         return 1
@@ -2167,11 +2182,41 @@ def main():
         print(f"Error: could not load telegram.json: {e}")
         return 1
     DOWNLOAD_BASE_URL = load_download_base_url()
+    web_module = None
+    try:
+        web_module = _load_web_module()
+    except Exception as e:
+        print(f"Warning: could not load web UI module: {type(e).__name__}")
 
     async def post_init(app):
+        global _web_runner
         await restore_pending_jobs(app)
+        if web_module is None:
+            return
+        try:
+            _web_runner = await web_module.start_web_server(
+                sys.modules[__name__], host="0.0.0.0", port=8090
+            )
+        except Exception as e:
+            print(f"Warning: could not start web UI: {type(e).__name__}")
 
-    application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
+    async def post_shutdown(app):
+        global _web_runner
+        if _web_runner is None:
+            return
+        try:
+            await _web_runner.cleanup()
+        except Exception:
+            pass
+        _web_runner = None
+
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
     if CallbackQueryHandler is not None:
         application.add_handler(CallbackQueryHandler(handle_callback))
     application.add_handler(MessageHandler(filters.ALL, handle_message))

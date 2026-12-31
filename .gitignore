@@ -4,6 +4,7 @@ archive_config.json
 db.json
 jobs.json
 bot_state.json
+web_auth.json
 output.log
 *.mp3
 *.wav
