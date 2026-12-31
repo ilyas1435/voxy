@@ -107,6 +107,16 @@ def caption_wants_translate(text):
 BOT_TOKEN = ""
 ALLOWED_CHAT_ID = ""
 DOWNLOAD_BASE_URL = ""
+_telegram_bot = None
+
+
+def get_web_notification_target():
+    """Return (telegram_bot, chat_id) for web job notifications when connected."""
+    telegram_bot = globals().get("_telegram_bot")
+    chat_id = str(ALLOWED_CHAT_ID or "").strip()
+    if telegram_bot is not None and chat_id:
+        return telegram_bot, chat_id
+    return None, None
 
 WELCOME_TEXT = (
     "👋 أرسل ملف .txt أو .zip أو رابط مقال (أو عدة روابط مفصولة بفاصلة) "
@@ -1614,7 +1624,7 @@ async def restore_pending_jobs(application):
         if not os.path.isfile(path):
             continue
         chat_id = rec.get("chat_id")
-        if chat_id is None:
+        if chat_id in (None, "", "web"):
             chat_id = ALLOWED_CHAT_ID
         try:
             upload_size = os.path.getsize(path)
@@ -2198,7 +2208,8 @@ def main():
         print(f"Warning: could not load web UI module: {type(e).__name__}")
 
     async def post_init(app):
-        global _web_runner
+        global _web_runner, _telegram_bot
+        _telegram_bot = app.bot
         await restore_pending_jobs(app)
         if web_module is None:
             return
