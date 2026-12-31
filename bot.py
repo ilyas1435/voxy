@@ -9,6 +9,7 @@ import os
 import re
 import sys
 import time
+import zipfile
 from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
@@ -50,24 +51,69 @@ def _load_archive_uploader():
 
 archive_uploader = _load_archive_uploader()
 
+
+def _load_article_extractor():
+    """Load article_extractor.py from the bot directory."""
+    path = os.path.join(BASE_DIR, "article_extractor.py")
+    spec = importlib.util.spec_from_file_location("voxy_article_extractor", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"article_extractor.py not found at {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["voxy_article_extractor"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+article_extractor = _load_article_extractor()
+
+
+def _load_translator():
+    path = os.path.join(BASE_DIR, "translator.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("voxy_translator", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"translator.py not found at {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["voxy_translator"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+translator = _load_translator()
+
+
+def caption_wants_translate(text):
+    if translator is not None:
+        return bool(translator.parse_translate_flag(text)[1])
+    import re
+    return bool(re.search(r"(?<![\w.])(?:ترجم|tr|t)(?![\w.])", str(text or ""), re.IGNORECASE))
+
+
 BOT_TOKEN = ""
 ALLOWED_CHAT_ID = ""
 DOWNLOAD_BASE_URL = ""
 
 WELCOME_TEXT = (
-    "👋 أرسل ملف .txt أو .zip وسأحوّله إلى صوت وأحفظ الناتج عندي.\n"
+    "👋 أرسل ملف .txt أو .zip أو رابط مقال (أو عدة روابط مفصولة بفاصلة) "
+    "وسأحوّلها إلى صوت وأحفظ الناتج عندي.\n"
+    "⚡ أضف now أو 1 بعد الرابط لتنفيذه أولاً ثم استئناف العمل الحالي.\n"
     "📋 /queue أو /status لمتابعة قائمة الانتظار، /files للملفات الجاهزة، "
     "/key لتفاصيل المفاتيح، /clear لمسح المنتظرين، "
-    "/clean لحذف الملفات المنتهية والسجل (مع استثناء الجاري والمنتظر).\n"
+    "/clean لحذف الملفات المنتهية والسجل (مع استثناء الجاري والمنتظر)، "
+    "/zip لتجميع كل ملفات MP3 المنفردة في ملف ZIP واحد.\n"
     "☁️ /archive_api لضبط مفاتيح Archive.org، /archive لرفع الملفات الجاهزة."
 )
-UNSUPPORTED_TEXT = "⚠️ أرسل ملف .txt أو .zip فقط."
+UNSUPPORTED_TEXT = "⚠️ أرسل ملف .txt أو .zip أو رابط مقال http(s) فقط."
 
 _processing_lock = None
 _running_tasks = set()
 _job_queue = None
 _worker_task = None
 _current_job = None
+_priority_jobs = []
+_paused_jobs = []
+_url_ingest_lock = None
 _archive_input_state = None
 
 # Run script.py's main() with its own Telegram notifications suppressed, so the
@@ -120,24 +166,63 @@ def load_download_base_url(path=None):
     return str(data.get("download_base_url") or "").strip()
 
 
-def sanitize_upload_name(file_name):
-    """Return a safe .txt/.zip basename, or None if the file is not accepted."""
+def sanitize_job_name(file_name, allow_batch=True):
+    """Return a safe basename for an input job, or None if unsupported."""
     if not isinstance(file_name, str):
         return None
     name = os.path.basename(file_name.replace("\\", "/")).strip()
     if not name or name in (".", ".."):
         return None
     stem, ext = os.path.splitext(name)
-    if not stem or ext.lower() not in (".txt", ".zip"):
+    allowed = {".txt", ".zip"}
+    if allow_batch:
+        allowed.add(article_extractor.MANIFEST_EXTENSION)
+    if not stem or ext.lower() not in allowed:
         return None
     return name
 
 
-def output_zip_path(file_name, base_dir=None):
+def sanitize_upload_name(file_name):
+    """Return a safe .txt/.zip basename, or None if the file is not accepted."""
+    return sanitize_job_name(file_name, allow_batch=False)
+
+
+def output_path_for_job(file_name, base_dir=None, translate=False, direct_mp3=False):
     """Expected result path produced by script.py for this input filename."""
     base = base_dir or BASE_DIR
     stem = os.path.splitext(os.path.basename(file_name))[0]
-    return os.path.join(base, OUTPUT_ROOT_NAME, stem + ".zip")
+    if translate and not stem.endswith("-ar"):
+        stem += "-ar"
+    ext = ".mp3" if direct_mp3 else ".zip"
+    return os.path.join(base, OUTPUT_ROOT_NAME, stem + ext)
+
+
+def output_zip_path(file_name, base_dir=None, translate=False):
+    """Backward-compatible zip output path helper."""
+    return output_path_for_job(
+        file_name, base_dir=base_dir, translate=translate, direct_mp3=False
+    )
+
+
+def resolve_output_path(file_name, base_dir=None, translate=False, direct_mp3=False):
+    """Return the actual output path, including multipart direct MP3 names."""
+    expected = output_path_for_job(
+        file_name, base_dir=base_dir, translate=translate, direct_mp3=direct_mp3
+    )
+    if direct_mp3 and not os.path.isfile(expected):
+        stem = expected[:-4]
+        folder = os.path.dirname(expected)
+        prefix = os.path.basename(stem) + "_part"
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            names = []
+        for name in names:
+            if name.startswith(prefix) and name.endswith(".mp3"):
+                candidate = os.path.join(folder, name)
+                if os.path.isfile(candidate):
+                    return candidate
+    return expected
 
 
 def was_successful(returncode, log, output_zip):
@@ -423,7 +508,7 @@ def state_path(base_dir=None):
 
 
 def default_state():
-    return {"version": 1, "current": None, "queue": [], "files": {}}
+    return {"version": 1, "current": None, "queue": [], "paused": [], "files": {}}
 
 
 def load_state(base_dir=None):
@@ -440,6 +525,8 @@ def load_state(base_dir=None):
         state["current"] = loaded["current"]
     if isinstance(loaded.get("queue"), list):
         state["queue"] = [item for item in loaded["queue"] if isinstance(item, dict)]
+    if isinstance(loaded.get("paused"), list):
+        state["paused"] = [item for item in loaded["paused"] if isinstance(item, dict)]
     if isinstance(loaded.get("files"), dict):
         state["files"] = loaded["files"]
     return state
@@ -476,6 +563,9 @@ def serialize_runtime_item(item):
         "message_id": item.get("message_id"),
         "started_at": item.get("started_at", ""),
         "queued_at": item.get("queued_at", ""),
+        "priority": bool(item.get("priority")),
+        "translate": bool(item.get("translate")),
+        "direct_mp3": bool(item.get("direct_mp3")),
         "progress": dict(progress) if isinstance(progress, dict) else None,
     }
 
@@ -555,7 +645,14 @@ def queue_runtime_items():
         queued_items = list(get_job_queue()._queue)
     except AttributeError:
         queued_items = []
-    return [item for item in queued_items if isinstance(item, dict)]
+    items = [item for item in _priority_jobs if isinstance(item, dict)]
+    items.extend(item for item in queued_items if isinstance(item, dict))
+    return items
+
+
+def paused_runtime_items():
+    """Paused jobs in the order they will resume (most recent first)."""
+    return [item for item in reversed(_paused_jobs) if isinstance(item, dict)]
 
 
 def persist_runtime_state(file_record=None, base_dir=None):
@@ -563,6 +660,7 @@ def persist_runtime_state(file_record=None, base_dir=None):
     state = load_state(base_dir)
     state["current"] = serialize_runtime_item(_current_job) if isinstance(_current_job, dict) else None
     state["queue"] = [serialize_runtime_item(item) for item in queue_runtime_items()]
+    state["paused"] = [serialize_runtime_item(item) for item in paused_runtime_items()]
     if file_record is not None:
         file_name, record = file_record
         files = state.setdefault("files", {})
@@ -609,6 +707,9 @@ def load_pending_from_state(base_dir=None):
     current = state.get("current")
     if isinstance(current, dict) and current.get("file_name"):
         pending.append(dict(current))
+    for item in state.get("paused", []):
+        if isinstance(item, dict) and item.get("file_name"):
+            pending.append(dict(item))
     for item in state.get("queue", []):
         if isinstance(item, dict) and item.get("file_name"):
             pending.append(dict(item))
@@ -616,7 +717,7 @@ def load_pending_from_state(base_dir=None):
 
 
 def list_available_files(base_dir=None, download_base_url=None):
-    """Completed outputs from state plus any zips already in voxy_output/."""
+    """Completed outputs from state plus zips/mp3s already in voxy_output/."""
     base = base_dir or BASE_DIR
     if download_base_url is None:
         download_base_url = DOWNLOAD_BASE_URL or load_download_base_url()
@@ -652,7 +753,7 @@ def list_available_files(base_dir=None, download_base_url=None):
     if os.path.isdir(output_dir):
         for root, _dirs, names in os.walk(output_dir):
             for name in sorted(names):
-                if not name.lower().endswith(".zip"):
+                if not name.lower().endswith((".zip", ".mp3")):
                     continue
                 abs_path = os.path.join(root, name)
                 if not os.path.isfile(abs_path) or os.path.abspath(abs_path) in seen_paths:
@@ -711,25 +812,25 @@ def get_job_queue():
 
 def reset_queue_state():
     """Reset queue globals (useful in tests and clean shutdowns)."""
-    global _job_queue, _worker_task, _current_job, _archive_input_state
+    global _job_queue, _worker_task, _current_job, _url_ingest_lock, _archive_input_state
     _job_queue = None
     _worker_task = None
     _current_job = None
+    _priority_jobs.clear()
+    _paused_jobs.clear()
+    _url_ingest_lock = None
     _archive_input_state = None
     _running_tasks.clear()
 
 
 def get_queue_snapshot():
     """Return (current_file_name_or_None, list_of_pending_file_names)."""
-    queue = get_job_queue()
     pending = []
-    try:
-        queued_items = list(queue._queue)
-    except AttributeError:
-        queued_items = []
-    for item in queued_items:
-        if isinstance(item, dict):
-            pending.append(item.get("file_name", ""))
+    for item in queue_runtime_items():
+        pending.append(item.get("file_name", ""))
+    paused_names = [item.get("file_name", "") for item in paused_runtime_items()]
+    # Paused jobs resume before normal waiting jobs, so show them first.
+    pending = pending[:len(_priority_jobs)] + paused_names + pending[len(_priority_jobs):]
     current = None
     if isinstance(_current_job, dict):
         current = _current_job.get("file_name")
@@ -768,9 +869,11 @@ def build_queue_status_message(current_file, pending_files, files_count=None,
 
 
 def drain_pending_jobs():
-    """Remove and return all waiting items without touching the running job."""
+    """Remove and return waiting items without touching current/paused jobs."""
     queue = get_job_queue()
     cleared_items = []
+    while _priority_jobs:
+        cleared_items.append(_priority_jobs.pop(0))
     while True:
         try:
             item = queue.get_nowait()
@@ -785,23 +888,42 @@ def drain_pending_jobs():
 
 
 def clear_pending_jobs():
-    """Remove all waiting jobs from the FIFO queue without touching the running job."""
+    """Remove all waiting jobs from the queue without touching current/paused jobs."""
     return len(drain_pending_jobs())
 
 
 def is_bot_busy():
-    """True while a job is running or waiting items remain in the queue."""
+    """True while a job is running, paused, or waiting in the queue."""
     queue = get_job_queue()
     worker_active = _worker_task is not None and not _worker_task.done()
     return bool(
         _current_job is not None
         or worker_active
         or not queue.empty()
+        or _priority_jobs
+        or _paused_jobs
     )
 
 
-def enqueue_job(bot, chat_id, file_name, upload_size=0):
-    """Add a downloaded file to the FIFO queue and start the worker if idle."""
+def _request_preempt_current():
+    """Ask the running script subprocess to stop so a priority job can run."""
+    current = _current_job
+    if not isinstance(current, dict):
+        return False
+    current["preempt_requested"] = True
+    proc = current.get("proc")
+    if proc is not None:
+        try:
+            if getattr(proc, "returncode", None) is None:
+                proc.terminate()
+        except Exception:
+            pass
+    return True
+
+
+def enqueue_job(bot, chat_id, file_name, upload_size=0, priority=False, translate=False,
+                direct_mp3=False):
+    """Add a file to the FIFO queue; priority jobs jump ahead and preempt."""
     global _worker_task, _current_job
     queue = get_job_queue()
     worker_active = _worker_task is not None and not _worker_task.done()
@@ -813,6 +935,11 @@ def enqueue_job(bot, chat_id, file_name, upload_size=0):
         "upload_size": upload_size,
         "message_id": None,
         "was_queued": worker_active,
+        "priority": bool(priority),
+        "translate": bool(translate),
+        "direct_mp3": bool(direct_mp3),
+        "preempt_requested": False,
+        "proc": None,
         "ready": asyncio.Event(),
         "queued_at": timestamp,
         "started_at": "" if worker_active else timestamp,
@@ -828,13 +955,25 @@ def enqueue_job(bot, chat_id, file_name, upload_size=0):
         task.add_done_callback(_running_tasks.discard)
         return False, 0, item
 
-    position = (1 if _current_job is not None else 0) + queue.qsize() + 1
+    if priority:
+        _priority_jobs.append(item)
+        _request_preempt_current()
+        return True, 1, item
+
+    position = (1 if _current_job is not None else 0) + len(_priority_jobs) + queue.qsize() + 1
     queue.put_nowait(item)
     return True, position, item
 
 
+def format_paused_message(file_name):
+    return (
+        f"⏸️ تم تعليق المعالجة مؤقتًا: {file_name} "
+        "— سيستأنف تلقائيًا بعد العملية العاجلة."
+    )
+
+
 async def queue_worker(first_item=None):
-    """Process queued files strictly one-by-one in FIFO order."""
+    """Process queued files one-by-one, with urgent preemption support."""
     global _worker_task, _current_job, _job_queue
     queue = get_job_queue()
     try:
@@ -847,32 +986,59 @@ async def queue_worker(first_item=None):
                     item["started_at"] = now_text()
                 persist_runtime_state()
             else:
-                try:
-                    item = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
+                if _priority_jobs:
+                    item = _priority_jobs.pop(0)
+                    from_queue = False
+                elif _paused_jobs:
+                    item = _paused_jobs.pop()
+                    from_queue = False
+                    item["resuming_paused"] = True
+                else:
+                    try:
+                        item = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    from_queue = True
                 _current_job = item
                 item["started_at"] = now_text()
-                from_queue = True
                 persist_runtime_state()
+            result = None
             try:
                 ready = item.get("ready")
                 if ready is not None:
                     await ready.wait()
-                if item.get("was_queued"):
+                if item.get("preempt_requested"):
+                    result = "preempted"
+                else:
+                    if item.get("was_queued") or item.get("resuming_paused"):
+                        await edit_status_message(
+                            item["bot"],
+                            item["chat_id"],
+                            item.get("message_id"),
+                            format_processing_message(
+                                item["file_name"], item.get("upload_size", 0)
+                            ),
+                        )
+                    result = await process_upload(item)
+                if result == "preempted" or item.get("preempt_requested"):
+                    item["preempt_requested"] = False
+                    item["resuming_paused"] = False
+                    item["proc"] = None
+                    if _current_job is item:
+                        _current_job = None
+                    _paused_jobs.append(item)
                     await edit_status_message(
                         item["bot"],
                         item["chat_id"],
                         item.get("message_id"),
-                        format_processing_message(
-                            item["file_name"], item.get("upload_size", 0)
-                        ),
+                        format_paused_message(item["file_name"]),
                     )
-                await process_upload(item)
+                    persist_runtime_state()
             except Exception as e:
                 print(f"Queue worker error for {item.get('file_name')}: {type(e).__name__}")
             finally:
-                _current_job = None
+                if _current_job is item:
+                    _current_job = None
                 if from_queue:
                     try:
                         queue.task_done()
@@ -882,7 +1048,7 @@ async def queue_worker(first_item=None):
     finally:
         if _worker_task is asyncio.current_task():
             _worker_task = None
-            if _job_queue is queue and queue.empty():
+            if _job_queue is queue and queue.empty() and not _priority_jobs and not _paused_jobs:
                 _job_queue = None
 
 
@@ -964,7 +1130,7 @@ def get_processing_lock():
     return _processing_lock
 
 
-async def run_script_for_file(file_name, on_line=None):
+async def run_script_for_file(file_name, on_line=None, item=None):
     """Run script.py asynchronously, streaming its output lines to on_line."""
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -977,11 +1143,18 @@ async def run_script_for_file(file_name, on_line=None):
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
     )
+    if isinstance(item, dict):
+        item["proc"] = proc
     collected = []
     try:
         if proc.stdin is not None:
             try:
-                proc.stdin.write((file_name + "\n").encode("utf-8"))
+                stdin_line = file_name
+                if isinstance(item, dict) and item.get("translate"):
+                    stdin_line += " ترجم"
+                if isinstance(item, dict) and item.get("direct_mp3"):
+                    stdin_line += " mp3"
+                proc.stdin.write((stdin_line + "\n").encode("utf-8"))
                 await proc.stdin.drain()
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -1066,7 +1239,11 @@ async def process_upload(item):
     bot = item["bot"]
     chat_id = item["chat_id"]
     file_name = item["file_name"]
-    output_zip = output_zip_path(file_name)
+    translate = bool(item.get("translate"))
+    direct_mp3 = bool(item.get("direct_mp3"))
+    output_path = output_path_for_job(
+        file_name, translate=translate, direct_mp3=direct_mp3
+    )
     started = time.monotonic()
 
     def on_progress_line(line):
@@ -1086,43 +1263,121 @@ async def process_upload(item):
 
     try:
         returncode, log = await run_script_for_file(
-            file_name, on_line=on_progress_line
+            file_name, on_line=on_progress_line, item=item
         )
     except Exception as e:
         returncode = None
         log = f"Could not start script.py: {type(e).__name__}: {e}"
+    finally:
+        item["proc"] = None
     elapsed = time.monotonic() - started
+
+    if item.get("preempt_requested"):
+        print(f"--- script.py paused for priority job: {file_name} ---")
+        return "preempted"
 
     print(f"--- script.py finished for {file_name} (exit {returncode}) ---")
     if log.strip():
         print(log.rstrip())
 
-    success = was_successful(returncode, log, output_zip)
-    summary = build_finished_summary(file_name, success, output_zip, elapsed, log)
-    record = make_file_record(file_name, success, output_zip, log)
+    actual_output = resolve_output_path(
+        file_name, translate=translate, direct_mp3=direct_mp3
+    )
+    success = was_successful(returncode, log, actual_output)
+    summary = build_finished_summary(file_name, success, actual_output, elapsed, log)
+    record = make_file_record(file_name, success, actual_output, log)
     persist_runtime_state(file_record=(file_name, record))
     # Always send the final success/failure as a new message so it still
     # reaches the user even if the original status message was deleted.
     await send_summary(bot, chat_id, summary)
 
 
-def protected_file_names(base_dir=None):
-    """Names of files that are currently running or waiting in the queue/state."""
+def _manifest_meta(manifest_name, base_dir):
+    """Return (txt_files, translate_flag) for a .voxybatch manifest."""
+    if not str(manifest_name or "").lower().endswith(article_extractor.MANIFEST_EXTENSION):
+        return [], False
+    path = os.path.join(base_dir, os.path.basename(str(manifest_name)))
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return [], False
+    if not isinstance(manifest, dict):
+        return [], False
     names = []
+    for raw_name in manifest.get("files") or []:
+        clean = os.path.basename(str(raw_name))
+        if clean and clean.lower().endswith(".txt"):
+            names.append(clean)
+    return names, bool(manifest.get("translate"))
+
+
+def _manifest_input_names(manifest_name, base_dir):
+    """Extracted txt files referenced by a .voxybatch manifest."""
+    return _manifest_meta(manifest_name, base_dir)[0]
+
+
+def _translated_companion_names(name):
+    low = str(name or "").lower()
+    stem, ext = os.path.splitext(os.path.basename(str(name or "")))
+    if not stem:
+        return []
+    if low.endswith(".txt"):
+        return [stem + "-ar.txt", stem + "-ar.zip", stem + "-ar.mp3"]
+    if low.endswith(".zip"):
+        return [stem + "-ar.zip"]
+    if low.endswith(article_extractor.MANIFEST_EXTENSION):
+        return [stem + "-ar.zip"]
+    return []
+
+
+def output_stem_is_protected(stem, protected_stems):
+    """True if an output stem belongs to an active input (including multipart)."""
+    low = str(stem or "").lower()
+    if low in protected_stems:
+        return True
+    for protected in protected_stems:
+        prefix = protected + "_part"
+        if low.startswith(prefix):
+            suffix = low[len(prefix):]
+            if suffix.isdigit():
+                return True
+    return False
+
+
+def protected_file_names(base_dir=None):
+    """Names of files that are currently running, paused, or waiting."""
+    base = base_dir or BASE_DIR
+    entries = []
     if isinstance(_current_job, dict) and _current_job.get("file_name"):
-        names.append(_current_job["file_name"])
+        entries.append((_current_job["file_name"], bool(_current_job.get("translate"))))
     for item in queue_runtime_items():
         if item.get("file_name"):
-            names.append(item["file_name"])
-    state = load_state(base_dir)
+            entries.append((item["file_name"], bool(item.get("translate"))))
+    for item in _paused_jobs:
+        if isinstance(item, dict) and item.get("file_name"):
+            entries.append((item["file_name"], bool(item.get("translate"))))
+    state = load_state(base)
     current = state.get("current")
     if isinstance(current, dict) and current.get("file_name"):
-        names.append(current["file_name"])
-    for item in state.get("queue", []):
-        if isinstance(item, dict) and item.get("file_name"):
-            names.append(item["file_name"])
+        entries.append((current["file_name"], bool(current.get("translate"))))
+    for key in ("paused", "queue"):
+        for item in state.get(key, []):
+            if isinstance(item, dict) and item.get("file_name"):
+                entries.append((item["file_name"], bool(item.get("translate"))))
+    expanded = []
+    for name, translate in entries:
+        expanded.append(name)
+        manifest_files, manifest_translate = _manifest_meta(name, base)
+        expanded.extend(manifest_files)
+        wants_translate = bool(translate or manifest_translate)
+        if wants_translate:
+            for companion in _translated_companion_names(name):
+                expanded.append(companion)
+            for txt_name in manifest_files:
+                expanded.extend(_translated_companion_names(txt_name))
     unique = []
-    for name in names:
+    for name in expanded:
         clean_name = os.path.basename(str(name))
         if clean_name and clean_name not in unique:
             unique.append(clean_name)
@@ -1142,7 +1397,7 @@ def clean_inputs_and_outputs(base_dir=None, protected_names=None):
     protected = {os.path.basename(str(n)) for n in protected_names if n}
     protected_stems = {
         os.path.splitext(name)[0].lower() for name in protected
-        if name.lower().endswith((".txt", ".zip"))
+        if name.lower().endswith((".txt", ".zip", ".voxybatch", ".mp3"))
     }
     deleted = 0
     freed = 0
@@ -1164,7 +1419,7 @@ def clean_inputs_and_outputs(base_dir=None, protected_names=None):
     except OSError:
         entries = []
     for name in entries:
-        if not name.lower().endswith((".txt", ".zip")):
+        if not name.lower().endswith((".txt", ".zip", article_extractor.MANIFEST_EXTENSION)):
             continue
         if name in protected:
             continue
@@ -1176,10 +1431,10 @@ def clean_inputs_and_outputs(base_dir=None, protected_names=None):
     if os.path.isdir(output_dir):
         for root, _dirs, files in os.walk(output_dir):
             for name in files:
-                if not name.lower().endswith(".zip"):
+                if not name.lower().endswith((".zip", ".mp3")):
                     continue
                 stem = os.path.splitext(name)[0].lower()
-                if name in protected or stem in protected_stems:
+                if name in protected or output_stem_is_protected(stem, protected_stems):
                     continue
                 path = os.path.join(root, name)
                 if os.path.isfile(path):
@@ -1192,11 +1447,122 @@ def clean_inputs_and_outputs(base_dir=None, protected_names=None):
             name: rec for name, rec in files_state.items()
             if name in protected
         }
-    if not state.get("current") and not state.get("queue") and not state.get("files"):
+    if (
+        not state.get("current")
+        and not state.get("queue")
+        and not state.get("paused")
+        and not state.get("files")
+    ):
         clear_state(base)
     else:
         save_state(state, base)
     return deleted, freed, failed
+
+
+def create_articles_zip(base_dir=None, download_base_url=None):
+    """Bundle standalone voxy_output MP3s into one zip, remove them, and record it."""
+    base = base_dir or BASE_DIR
+    if download_base_url is None:
+        download_base_url = DOWNLOAD_BASE_URL or load_download_base_url()
+    output_dir = os.path.join(base, OUTPUT_ROOT_NAME)
+    protected_names = protected_file_names(base)
+    protected = {os.path.basename(str(n)) for n in protected_names if n}
+    protected_stems = {
+        os.path.splitext(name)[0].lower() for name in protected
+        if name.lower().endswith((".txt", ".zip", ".voxybatch", ".mp3"))
+    }
+    mp3_paths = []
+    if os.path.isdir(output_dir):
+        for name in sorted(os.listdir(output_dir)):
+            if not name.lower().endswith(".mp3"):
+                continue
+            if name in protected:
+                continue
+            stem = os.path.splitext(name)[0].lower()
+            if output_stem_is_protected(stem, protected_stems):
+                continue
+            path = os.path.join(output_dir, name)
+            if os.path.isfile(path):
+                mp3_paths.append(path)
+    if not mp3_paths:
+        return {"created": False, "count": 0}
+
+    os.makedirs(output_dir, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base_name = f"articles-{timestamp}"
+    zip_path = os.path.join(output_dir, base_name + ".zip")
+    counter = 2
+    while os.path.exists(zip_path):
+        zip_path = os.path.join(output_dir, f"{base_name}-{counter}.zip")
+        counter += 1
+    tmp_zip = zip_path + ".tmp"
+    if os.path.exists(tmp_zip):
+        os.remove(tmp_zip)
+    members = [os.path.basename(path) for path in mp3_paths]
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            for path, member in zip(mp3_paths, members):
+                zf.write(path, arcname=member)
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                raise RuntimeError(f"Corrupted zip entry: {bad}")
+            if sorted(zf.namelist()) != sorted(members):
+                raise RuntimeError("Zip entry count mismatch")
+        os.replace(tmp_zip, zip_path)
+    except Exception:
+        if os.path.exists(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except OSError:
+                pass
+        raise
+
+    removed = set()
+    for path in mp3_paths:
+        try:
+            os.remove(path)
+            removed.add(os.path.abspath(path))
+        except OSError as e:
+            print(f"Warning: could not remove {path}: {e}")
+
+    state = load_state(base)
+    files_state = state.get("files")
+    if isinstance(files_state, dict):
+        kept = {}
+        for key, rec in files_state.items():
+            rel = str(rec.get("output") or "").replace("\\", "/") if isinstance(rec, dict) else ""
+            abs_rec = (
+                os.path.abspath(os.path.join(base, *rel.split("/")))
+                if rel else ""
+            )
+            if abs_rec in removed:
+                continue
+            kept[key] = rec
+        state["files"] = kept
+    else:
+        state["files"] = {}
+    zip_name = os.path.basename(zip_path)
+    record = make_file_record(
+        zip_name, True, zip_path, base_dir=base,
+        download_base_url=download_base_url,
+    )
+    state["files"][zip_name] = record
+    save_state(state, base)
+    try:
+        size = os.path.getsize(zip_path)
+    except OSError:
+        size = 0
+    link = build_download_link(download_base_url, zip_path)
+    return {
+        "created": True,
+        "count": len(mp3_paths),
+        "name": zip_name,
+        "path": zip_path,
+        "size": size,
+        "download_url": link,
+        "removed": len(removed),
+    }
 
 
 async def send_status_message(bot, chat_id, text):
@@ -1217,7 +1583,7 @@ async def restore_pending_jobs(application):
     reset_queue_state()
     restored = 0
     for rec in pending:
-        file_name = sanitize_upload_name(rec.get("file_name", ""))
+        file_name = sanitize_job_name(rec.get("file_name", ""))
         if not file_name:
             continue
         path = os.path.join(BASE_DIR, file_name)
@@ -1231,7 +1597,10 @@ async def restore_pending_jobs(application):
         except OSError:
             upload_size = int(rec.get("size", 0) or 0)
         worker_active, position, item = enqueue_job(
-            bot, chat_id, file_name, upload_size
+            bot, chat_id, file_name, upload_size,
+            priority=bool(rec.get("priority")),
+            translate=bool(rec.get("translate")),
+            direct_mp3=bool(rec.get("direct_mp3")),
         )
         if not worker_active:
             text = format_processing_message(file_name, upload_size)
@@ -1488,6 +1857,98 @@ async def handle_callback(update, context):
             pass
 
 
+def get_url_ingest_lock():
+    global _url_ingest_lock
+    if _url_ingest_lock is None:
+        _url_ingest_lock = asyncio.Lock()
+    return _url_ingest_lock
+
+
+def format_article_extraction_report(result):
+    lines = []
+    files = result.get("files") or []
+    if files:
+        suffix = " ⚡ أولوية عاجلة" if result.get("priority") else ""
+        lines.append(f"📄 تم استخراج {len(files)} مقال من الروابط.{suffix}".rstrip())
+        if len(files) > 1:
+            lines.append("📦 سيتم تجميع كل الملفات الصوتية في ملف zip واحد.")
+        elif result.get("direct_mp3"):
+            lines.append("🎧 سيتم إخراج المقال كملف MP3 مباشر بدون zip.")
+        if result.get("translate"):
+            lines.append("🌐 سيتم ترجمة المحتوى إلى العربية.")
+    for error in result.get("errors") or []:
+        url = error.get("url", "")
+        reason = error.get("error", "")
+        lines.append(f"⚠️ تعذر استخراج {url}: {reason}")
+    return "\n".join(lines)
+
+
+async def handle_url_message(message, context, text):
+    """Extract article URL(s), save txt/manifest, and queue conversion."""
+    parsed = article_extractor.parse_article_request(text)
+    if parsed is None:
+        return False
+    async with get_url_ingest_lock():
+        try:
+            result = await asyncio.to_thread(
+                article_extractor.prepare_articles, text, BASE_DIR
+            )
+        except Exception as exc:
+            await message.reply_text(
+                f"❌ تعذر تجهيز الروابط: {type(exc).__name__}"
+            )
+            return True
+    if not result.get("files") or not result.get("job_file"):
+        lines = ["❌ تعذر استخراج محتوى المقال من الروابط:"]
+        for error in result.get("errors") or []:
+            lines.append(f"• {error.get('url', '')}: {error.get('error', '')}")
+        if len(lines) == 1:
+            lines.append("• لم يتم العثور على مقال واضح في الصفحة.")
+        await message.reply_text("\n".join(lines))
+        return True
+    await message.reply_text(format_article_extraction_report(result))
+    job_file = result["job_file"]
+    path = os.path.join(BASE_DIR, job_file)
+    if not os.path.isfile(path):
+        await message.reply_text("❌ تعذر العثور على الملف الناتج من استخراج المقال.")
+        return True
+    try:
+        upload_size = os.path.getsize(path)
+    except OSError:
+        upload_size = 0
+    chat = getattr(message, "chat", None)
+    chat_id = getattr(chat, "id", None)
+    if chat_id is None:
+        chat_id = str(ALLOWED_CHAT_ID)
+    priority = bool(result.get("priority"))
+    translate = bool(result.get("translate", parsed.get("translate")))
+    direct_mp3 = bool(
+        result.get("direct_mp3")
+        if "direct_mp3" in result
+        else (len(result.get("files") or []) == 1 and job_file.lower().endswith(".txt"))
+    )
+    worker_active, position, item = enqueue_job(
+        context.bot, chat_id, job_file, upload_size,
+        priority=priority, translate=translate, direct_mp3=direct_mp3,
+    )
+    try:
+        if not worker_active:
+            status_text = format_processing_message(job_file, upload_size)
+        elif priority:
+            status_text = (
+                f"⚡ في الطابور العاجل: {job_file} "
+                f"({format_file_size(upload_size)})"
+            )
+        else:
+            status_text = format_queued_message(job_file, upload_size, position)
+        sent = await message.reply_text(status_text)
+        item["message_id"] = getattr(sent, "message_id", None)
+    finally:
+        persist_runtime_state()
+        item["ready"].set()
+    return True
+
+
 def is_allowed_update(update):
     message = getattr(update, "message", None)
     chat = getattr(update, "effective_chat", None)
@@ -1530,8 +1991,10 @@ async def handle_document(message, context, document):
     if chat_id is None:
         chat_id = str(ALLOWED_CHAT_ID)
 
+    caption = getattr(message, "caption", None) or getattr(document, "caption", None) or ""
+    translate = caption_wants_translate(caption)
     worker_active, position, item = enqueue_job(
-        context.bot, chat_id, file_name, upload_size
+        context.bot, chat_id, file_name, upload_size, translate=translate
     )
     try:
         if not worker_active:
@@ -1602,10 +2065,46 @@ async def handle_message(update, context):
             await message.reply_text(status_text)
     elif command == "/files":
         await message.reply_text(build_files_message())
+    elif command == "/zip":
+        try:
+            info = await asyncio.to_thread(create_articles_zip)
+        except Exception as e:
+            print(f"Failed to create articles zip: {type(e).__name__}")
+            await message.reply_text("❌ تعذر إنشاء ملف ZIP للملفات المنفردة.")
+        else:
+            if not info.get("created"):
+                await message.reply_text("📂 لا توجد ملفات MP3 منفردة لتجميعها حالياً.")
+            else:
+                lines = [
+                    f"🗜️ تم تجميع {info['count']} ملف MP3 في ملف ZIP واحد.",
+                    f"📦 {info['name']} ({format_file_size(info.get('size', 0))})",
+                ]
+                if info.get("download_url"):
+                    lines.append(f"🔗 {info['download_url']}")
+                else:
+                    lines.append(f"📁 {display_output_path(info['path'])}")
+                removed = int(info.get("removed", info.get("count", 0)))
+                if removed == info.get("count"):
+                    lines.append("🗑️ تم حذف ملفات MP3 المنفردة.")
+                elif removed > 0:
+                    lines.append(f"🗑️ تم حذف {removed} من ملفات MP3 المنفردة.")
+                else:
+                    lines.append("⚠️ لم يتم حذف ملفات MP3 المنفردة.")
+                await message.reply_text("\n".join(lines))
     elif command == "/archive_api":
         await start_archive_api_setup(message, text)
     elif command == "/archive":
         await start_archive_command(message)
+    elif command == "/url":
+        parts = text.split(None, 1)
+        request_text = parts[1].strip() if len(parts) > 1 else ""
+        if not request_text or article_extractor.parse_article_request(request_text) is None:
+            await message.reply_text(
+                "⚠️ أرسل رابط مقال بعد الأمر، مثل:\n"
+                "/url https://example.com/article now"
+            )
+        else:
+            await handle_url_message(message, context, request_text)
     elif command == "/key":
         await message.reply_text(build_keys_message())
     elif command == "/clear":
@@ -1638,7 +2137,7 @@ async def handle_message(update, context):
         elif protected:
             reply = "🧹 لا توجد ملفات منتهية للحذف حالياً."
         else:
-            reply = "🧹 لا توجد ملفات .txt أو .zip للحذف."
+            reply = "🧹 لا توجد ملفات منتهية أو نواتج للحذف."
         if protected:
             reply += f"\n⏭️ تم استثناء {len(protected)} ملف قيد المعالجة أو في الانتظار."
         reply += "\n🗂️ تم مسح سجل الملفات المنتهية."
@@ -1646,6 +2145,9 @@ async def handle_message(update, context):
             reply += f"\n⚠️ فشل حذف {failed} ملف."
         await message.reply_text(reply)
     elif text:
+        if article_extractor.parse_article_request(text) is not None:
+            if await handle_url_message(message, context, text):
+                return
         if await process_archive_input(message, context, text):
             return
         await message.reply_text(UNSUPPORTED_TEXT)

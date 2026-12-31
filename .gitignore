@@ -9,6 +9,7 @@ output.log
 *.wav
 *.zip
 *.tmp
+*.voxybatch
 voxy_work/
 voxy_output/
 temp_*/

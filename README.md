@@ -1,55 +1,272 @@
 # voxy
 
-Convert `.txt` books to `.mp3` audio using Gemini TTS.
+تحويل الكتب النصية `.txt` وأرشيفات `.zip` وروابط المقالات إلى ملفات صوتية `.mp3` باستخدام Gemini TTS، مع دعم الترجمة إلى العربية، وتنظيف عناوين المقالات، والتشغيل من الطرفية أو من بوت تيليجرام.
 
-## Setup
+## المتطلبات والتثبيت
 
-1. Install Python 3.10+, `requests`, `aiohttp` (for Archive.org uploads), and `ffmpeg`.
-2. Copy `api_keys.example.json` to `api_keys.json` and add your API keys.
-3. Run:
-
-```bash
-python3 script.py
-```
-
-Enter a `.txt` or `.zip` file name, or press Enter to process all files in the folder.
-
-Results are saved as zip archives in `voxy_output/` and temporary mp3 files are removed. For a `.zip` input, each book gets its own `.zip` inside the final master archive, which has the same name as the input zip.
-
-Model, voice, output MP3 bitrate (`settings.mp3_bitrate`, kbps, default `32`), and key settings can be changed in `db.json`. Merging generated WAV parts into the final MP3 streams directly into ffmpeg, so no large merged WAV is written to disk. Keys whose prepayment credits are depleted (HTTP 402) are marked temporarily exhausted and automatically rotated out until the next daily reset. Transient server/network errors (5xx/connection) are retried with exponential backoff for up to 30 minutes per chunk and do not consume key-rotation attempts; successful requests and key rotations reset that retry window.
-
-Optional Telegram notifications: copy `telegram.example.json` to `telegram.json` and add your `bot_token` and `chat_id`. If missing, notifications are skipped silently.
-
-## Telegram bot
-
-1. Copy `telegram.example.json` to `telegram.json` and set `bot_token` and `chat_id`. Only that chat is accepted. Optionally set `download_base_url` (e.g. `https://example.com/downloads`) to add a download link to the final summary.
-2. Install the Telegram libraries: `pip install python-telegram-bot aiohttp`
-3. Start the bot from the project folder:
+1. Python 3.10 أو أحدث.
+2. الحزم المطلوبة:
 
 ```bash
-python3 bot.py
+pip install requests aiohttp trafilatura python-telegram-bot
 ```
 
-Send the bot a `.txt` or `.zip` file. Files are downloaded immediately and processed one-by-one in FIFO order. Each file gets a status message that starts as `⏳ جاري معالجة: <file> (<size>)` (or `🕒 في الطابور (رقم <n>): ...` when busy) and changes to processing when its turn starts. When processing finishes, success or failure is always sent as a fresh message with output size, optional download link, elapsed time, and key counts split into active, temporarily exhausted/cooldown, and invalid/dead; it never edits the old status message, so deleting that message cannot hide the result. The generated zip stays on the server in `voxy_output/` and is not uploaded back to Telegram. While the bot runs `script.py`, the script's own Telegram integration is disabled. Use `/queue` (or `/status`) to see the running and waiting files plus live chunk progress (e.g. `📊 التقدم: 13/100 جزء (13%)`); when every key is temporarily unavailable, `/status` also shows that the job is paused, the keys' automatic renewal time (UTC), the remaining time, and that it will resume automatically. `/key` to show a concise summary of key counts and the next temporary renewal after a number of hours without revealing keys, `/files` to list completed outputs with download links, `/clear` to remove waiting files without stopping the current job, and `/clean` to delete finished input `.txt`/`.zip` files and generated zips in `voxy_output/` even while jobs are running or queued; it always keeps the current/queued inputs and their output zips and clears all other tracking. Current/queued/completed jobs, chunk progress, and download links are tracked in `bot_state.json` (written atomically next to the bot); pending jobs are restored and resumed on bot restart, and `/clean` clears finished state records (and the state file when nothing remains).
+3. تثبيت `ffmpeg` و`ffprobe` مع دعم `libmp3lame` (متاحان افتراضيًا في معظم التوزيعات عبر مدير الحزم).
+4. نسخ ملف المفاتيح:
 
-### Archive.org uploads
+```bash
+cp api_keys.example.json api_keys.json
+```
 
-The bot includes a separate `archive_uploader.py` module for uploading finished files from `voxy_output/` to Archive.org using its S3-style API. It streams files in chunks via `aiohttp` without loading them into RAM, runs up to 3 uploads concurrently per batch, and never prints or logs credentials.
+ثم إضافة مفاتيح Gemini API داخل `api_keys.json`. لا تشارك هذا الملف ولا تطبع محتوياته.
 
-1. Set your Archive.org S3 keys with `/archive_api` (the bot asks for `access_key` then `secret_key`, or use `/archive_api ACCESS_KEY SECRET_KEY`). Keys are saved in `archive_config.json` (owner-only permissions, gitignored) with these configurable defaults:
+5. اختياريًا: إعداد إشعارات تيليجرام من خلال نسخ `telegram.example.json` إلى `telegram.json` وإضافة `bot_token` و`chat_id`. إذا كان الملف غير موجود أو ناقصًا يتم تخطي الإشعارات بصمت. عند تشغيل `bot.py` يتم تعطيل إشعارات `script.py` تلقائيًا حتى لا تصل رسائل مكررة.
+
+الإعدادات العامة مثل الموديل والصوت وجودة MP3 (`settings.mp3_bitrate`) وفواصل المفاتيح وإعادة المحاولة موجودة في `db.json`.
+
+---
+
+# أولًا: الاستخدام من الطرفية
+
+انتقل إلى مجلد المشروع ثم شغّل:
+
+```bash
+cd /path/to/voxy
+python3 -u script.py
+```
+
+## التشغيل التفاعلي
+
+بعد ظهور المؤشر `>` يمكنك إدخال أحد الخيارات التالية:
+
+- اسم ملف `.txt` أو `.zip` مع الامتداد أو بدونه.
+- مسار ملف محلي.
+- رابط مقال أو أكثر مفصولة بفاصلة `,` أو فاصلة عربية `،`.
+- الضغط على Enter لمعالجة كل ملفات `.txt` و`.zip` الموجودة في المجلد الحالي مرتبة أبجديًا.
+
+أمثلة داخل التشغيل التفاعلي:
+
+```text
+book.txt
+books.zip
+book.txt ترجم
+book.txt mp3
+https://example.com/article
+https://example.com/a, https://example.com/b ترجم
+```
+
+للمعالجة غير التفاعلية لكل الملفات المحلية:
+
+```bash
+python3 -u script.py < /dev/null
+```
+
+## تمرير المدخلات من سطر الأوامر
+
+يمكن تمرير ملف محلي أو رابط أو أكثر مع الخيارات مباشرة:
+
+```bash
+# كتاب نصي عادي -> voxy_output/book.zip
+python3 script.py book.txt
+
+# كتاب نصي مع ترجمة إلى العربية -> voxy_output/book-ar.zip
+python3 script.py book.txt ترجم
+
+# كتاب نصي مباشر إلى MP3 بدون ZIP -> voxy_output/book.mp3
+python3 script.py book.txt mp3
+
+# كتاب نصي مترجم ومباشر إلى MP3 -> voxy_output/book-ar.mp3
+python3 script.py book.txt ترجم mp3
+
+# أرشيف كتب -> voxy_output/books.zip بمجلد لكل كتاب
+python3 script.py books.zip
+
+# أرشيف كتب مع ترجمة -> voxy_output/books-ar.zip
+python3 script.py books.zip ترجم
+
+# مقال منفرد -> voxy_output/<article-slug>.mp3 بدون ZIP
+python3 script.py "https://example.com/article"
+
+# مقال منفرد مترجم -> voxy_output/<article-slug>-ar.mp3
+python3 script.py "https://example.com/article" ترجم
+
+# عدة روابط في طلب واحد -> voxy_output/<batch>.zip بملفات MP3 مسطحة
+python3 script.py "https://example.com/a, https://example.com/b"
+```
+
+## الخيارات (الأعلام)
+
+| الخيار | المعنى | المدخلات المدعومة |
+|---|---|---|
+| `ترجم` أو `t` أو `tr` | ترجمة النص إلى العربية قبل تحويله إلى صوت | ملفات `.txt` و`.zip` وروابط المقالات |
+| `now` أو `1` | طلب أولوية عاجلة؛ أثره الفعلي في طابور بوت تيليجرام | روابط المقالات |
+| `mp3` | إخراج ملف MP3 مباشرة بدون تغليفه في ZIP | الملفات النصية المحلية `.txt` |
+
+ملاحظات:
+
+- في الطرفية لا يوجد طابور مهام متزامن، لذلك يُقبل `now`/`1` مع الروابط لكن الأولوية الفعلية تظهر عند الإرسال عبر البوت.
+- الترجمة تتخطى النصوص العربية تقريبًا، وتُخزن المقاطع المترجمة مؤقتًا لاستكمال العمل عند إعادة التشغيل.
+- ملفات `.txt` التي اكتمل تحويلها ومدخلات `.zip` المكتملة يتم تخطيها تلقائيًا عند إعادة التشغيل.
+
+## شكل النواتج
+
+كل النواتج تُحفظ في `voxy_output/`، والملفات المؤقتة تُحذف بعد النجاح.
+
+| المدخل | الوضع | الناتج |
+|---|---|---|
+| مقال رابط واحد | عادي | `voxy_output/<slug>.mp3` |
+| مقال رابط واحد | `ترجم` | `voxy_output/<slug>-ar.mp3` |
+| عدة روابط في رسالة واحدة | عادي | `voxy_output/<batch>.zip` يحتوي MP3 مسطحة |
+| عدة روابط في رسالة واحدة | `ترجم` | `voxy_output/<batch>-ar.zip` |
+| ملف `.txt` محلي | عادي | `voxy_output/<base>.zip` |
+| ملف `.txt` محلي | `ترجم` | `voxy_output/<base>-ar.zip` |
+| ملف `.txt` محلي مع `mp3` | عادي/مترجم | `voxy_output/<base>.mp3` أو `<base>-ar.mp3` |
+| أرشيف `.zip` لكتب | عادي | `voxy_output/<stem>.zip` بمجلد لكل كتاب |
+| أرشيف `.zip` لكتب | `ترجم` | `voxy_output/<stem>-ar.zip` |
+| أمر `/zip` من البوت | — | `voxy_output/articles-YYYYMMDD-HHMMSS.zip` |
+
+### تفاصيل مهمة
+
+- **المقالات:** يتم استخراج العنوان والمحتوى الرئيسي فقط، مع تنظيف العنوان من أسماء المواقع واللواحق والاقتباسات والرموز التعبيرية. الصفحات التي تعتمد كليًا على JavaScript قد لا تُستخرج ويظهر خطأ واضح.
+- **الملفات الطويلة:** إذا تجاوز الصوت ساعتين يتم تقسيمه إلى `_part01.mp3` و`_part02.mp3` وهكذا.
+- **ملفات ZIP للكتب:** كل كتاب داخل أرشيف `.zip` يُحفظ داخل مجلد باسم مساره داخل الأرشيف، مثل `book1/book1.mp3` و`dir/book2/book2.mp3`، بدون ZIP متداخلة.
+- **الاستئناف:** إذا توقف التحويل قبل الانتهاء تبقى الأجزاء المؤقتة وملفات العمل، وعند إعادة التشغيل يستأنف `script.py` المهام غير المكتملة تلقائيًا.
+- **إعادة المحاولة والمفاتيح:** المفاتيح المنتهية مؤقتًا أو المعطلة تُدار تلقائيًا مع الانتظار حتى تجديد الحصة أو انتهاء المهلة، والأخطاء الشبكية المؤقتة تُعاد بمهلة متزايدة.
+
+---
+
+# ثانيًا: الاستخدام من تيليجرام
+
+## الإعداد والتشغيل
+
+1. أنشئ `telegram.json` بجانب `bot.py`:
 
 ```json
 {
-  "access_key": "...",
-  "secret_key": "...",
-  "default_collection": "opensource",
-  "default_creator": "",
-  "default_language": "ara",
-  "default_subject": "",
-  "description_template": "Uploaded via Telegram Bot"
+  "bot_token": "...",
+  "chat_id": "...",
+  "download_base_url": "https://example.com/dl"
 }
 ```
 
-2. Use `/archive` to list the available files with sizes (same list as `/files`). Send one number or comma-separated numbers such as `1, 3` to upload them together as one Archive.org item. If keys are missing, `/archive` redirects to the key setup prompt.
-3. The uploader generates a unique lower-case alphanumeric/hyphen identifier with a timestamp suffix, detects `mediatype` from the extension, uses the filename as the title, and URI-encodes non-ASCII metadata values. It sends the item URL `https://archive.org/details/<identifier>` when the batch finishes.
-4. While uploads are active, `/status` keeps the audio conversion status unchanged and appends `☁️ Archive.org Uploads` with each filename, percent complete, uploaded/total size, speed, ETA, and an inline `Cancel` button that aborts active uploads cleanly.
+- `bot_token` و`chat_id` مطلوبان، والبوت يقبل الرسائل من `chat_id` المحدد فقط.
+- `download_base_url` اختياري، وعند ضبطه تضاف روابط تحميل مباشرة للنتائج والملفات. إذا تركته فارغًا يعرض البوت المسار المحلي.
+- لا تشارك `telegram.json` ولا تطبع محتوياته.
+
+2. شغّل البوت:
+
+```bash
+cd /path/to/voxy
+python3 bot.py
+```
+
+أو عبر PM2 في الخلفية:
+
+```bash
+pm2 start bot.py --name voxy-bot --interpreter python3
+pm2 restart voxy-bot
+pm2 status
+```
+
+3. أرسل `/start` أو `/help` لرؤية الرسالة الترحيبية.
+
+## إرسال الملفات
+
+أرسل ملفًا بصيغة `.txt` أو `.zip` للمحادثة:
+
+- يتم تنزيل الملف فورًا ووضعه في طابور FIFO.
+- لإضافة ترجمة إلى العربية أضف في وصف الملف `ترجم` أو `t` أو `tr`.
+- تظهر رسالة حالة تبدأ بـ `⏳ جاري معالجة` أو `🕒 في الطابور` ثم تتغير إلى حالة المعالجة.
+- عند الانتهاء تصل رسالة جديدة مستقلة بالنجاح أو الفشل، وتحتوي على الحجم والرابط إن وُجد والوقت وحالة المفاتيح. حذف رسالة الحالة لا يخفي النتيجة النهائية.
+- الناتج يبقى على السيرفر في `voxy_output/` ولا يُرسل كملف داخل تيليجرام.
+
+## إرسال روابط المقالات
+
+أرسل رابطًا واحدًا أو أكثر كرسالة عادية، أو استخدم الأمر `/url`:
+
+```text
+https://example.com/article
+https://example.com/a, https://example.com/b ترجم
+/url https://example.com/article now
+/url https://example.com/a, https://example.com/b now ترجم
+```
+
+- **رابط واحد:** ينتج ملف `<slug>.mp3` مباشر بدون ZIP (`<slug>-ar.mp3` مع الترجمة).
+- **عدة روابط في رسالة واحدة:** تنتج ملف ZIP واحدًا بملفات MP3 مسطحة، مع إضافة `-ar` عند الترجمة.
+- **`ترجم` أو `t` أو `tr`:** ترجمة المقالات إلى العربية قبل التحويل.
+- **`now` أو `1`:** أولوية عاجلة؛ إذا كانت هناك مهمة تعمل حاليًا يتم تعليقها بأمان عند آخر جزء محفوظ ثم تشغيل المهمة العاجلة، وبعد انتهائها يستأنف البوت المهمة المعلقة تلقائيًا.
+- يمكن دمج الخيارات في نفس الرسالة مثل `now ترجم`.
+- يتم استخراج العنوان النظيف والمحتوى الرئيسي فقط. المواقع التي تعتمد بالكامل على JavaScript قد تفشل برسالة واضحة.
+
+## أوامر البوت
+
+| الأمر | الاستخدام |
+|---|---|
+| `/start` أو `/help` | عرض رسالة الترحيب والمساعدة |
+| `/url <روابط> [now] [ترجم]` | استخراج مقال أو أكثر من الروابط وتحويله |
+| `/queue` أو `/status` | عرض المهمة الحالية والمنتظرين وعدد المكتمل والتقدم، مع حالة انتظار المفاتيح إن وُجدت |
+| `/files` | عرض كل النواتج الجاهزة (ZIP وMP3) مع الحجم ورابط التحميل أو المسار المحلي |
+| `/zip` | تجميع كل ملفات MP3 المنفردة في `voxy_output/` في ملف واحد ثم حذف المنفرد |
+| `/clean` | حذف المدخلات المنتهية والنواتج المنتهية وتنظيف السجل |
+| `/clear` | مسح الملفات المنتظرة فقط دون إيقاف المهمة الحالية |
+| `/key` | ملخص مختصر لحالة المفاتيح وموعد التجديد القادم دون كشف أي مفتاح |
+| `/archive_api` | ضبط مفاتيح Archive.org (بعد ذلك لا تشارك المحادثة أو السجل) |
+| `/archive` | اختيار ملفات من `voxy_output/` ورفعها إلى Archive.org |
+
+## تفاصيل `/zip` و`/files` و`/clean`
+
+### `/zip`
+
+- يجمع ملفات `.mp3` المنفردة الموجودة مباشرة في `voxy_output/`.
+- ينشئ ملفًا باسم `articles-YYYYMMDD-HHMMSS.zip` (مع لاحقة رقمية عند الحاجة لتجنب التعارض).
+- يتحقق من سلامة ZIP ثم يحذف ملفات MP3 المنفردة التي تم تجميعها.
+- يسجل ملف ZIP الناتج في السجل حتى يظهر في `/files`.
+- يرد باسم الملف وحجمه ورابط التحميل إن كان `download_base_url` مضبوطًا، وإلا يعرض المسار المحلي.
+- لا يستهلك نواتج المهام الجارية أو المنتظرة المحمية.
+- إذا لم توجد ملفات MP3 منفردة يرد بأن لا توجد ملفات لتجميعها.
+
+### `/files`
+
+- يعرض النواتج المكتملة المسجلة في `bot_state.json`.
+- يفحص أيضًا `voxy_output/` ويعرض أي ملفات `.zip` أو `.mp3` موجودة هناك.
+- لكل ملف يظهر الاسم والحجم ورابط التحميل إن وُجد رابط، أو المسار المحلي.
+- القائمة نفسها يستخدمها `/archive` عند اختيار ملفات الرفع.
+
+### `/clean`
+
+- يعمل حتى أثناء وجود مهام جارية أو منتظرة.
+- يحذف ملفات الإدخال المنتهية `.txt` و`.zip` و`.voxybatch` من مجلد المشروع.
+- يحذف ملفات النواتج `.zip` و`.mp3` غير المحمية من `voxy_output/`.
+- يحافظ على مدخلات المهام الجارية والمنتظرة والمعلقة، وعلى نواتجها، وعلى الملفات الوسيطة والترجمات النشطة مثل `-ar.txt` و`-ar.zip` و`-ar.mp3`.
+- يحذف سجلات الملفات المنتهية من `bot_state.json`، وإذا لم يبق شيء يمسح ملف الحالة.
+
+## تتبع الحالة والاستئناف
+
+- حالة الطابور والمهام المعلقة والملفات المكتملة محفوظة في `bot_state.json` بجانب البوت.
+- عند إعادة تشغيل البوت تُستأنف المهام الحالية والمنتظرة تلقائيًا إذا كانت ملفاتها موجودة.
+- التقدم الحالي والحالة تظهر في `/queue` و`/status`، بما في ذلك:
+  - عدد الأجزاء المكتملة والنسبة المئوية.
+  - اسم الكتاب الحالي في مهام ZIP.
+  - وقت تجديد المفاتيح والمدة المتبقية عند توقف كل المفاتيح مؤقتًا.
+
+## رفع الملفات إلى Archive.org
+
+يتطلب ذلك مفاتيح S3 من Archive.org:
+
+1. أرسل `/archive_api` وسيطلب البوت `access_key` ثم `secret_key`، أو استخدم `/archive_api ACCESS_KEY SECRET_KEY`.
+2. تُحفظ المفاتيح في `archive_config.json` بصلاحيات مقيدة، ولا تُطبع في السجلات.
+3. أرسل `/archive` لعرض قائمة الملفات الجاهزة مرقمة، ثم أرسل رقمًا واحدًا أو أرقامًا مفصولة بفواصل مثل `1, 3` لرفعها معًا كعنصر واحد.
+4. يتم الرفع على شكل أجزاء دون تحميل الملف كاملًا في الذاكرة، وبحد أقصى 3 عمليات رفع متزامنة.
+5. أثناء الرفع يعرض `/status` قسم `☁️ Archive.org Uploads` مع نسبة التقدم والسرعة والوقت المتوقع وزر `Cancel` لإلغاء الرفع.
+6. عند الانتهاء يصل رابط العنصر على Archive.org.
+
+---
+
+# تحسينات مقترحة لاحقًا (غير منفذة حاليًا)
+
+- إضافة أمر `/cancel` لإلغاء المهمة الحالية مع الحفاظ على أجزاء الاستئناف.
+- سياسة تنظيف تلقائية دورية للملفات القديمة حسب الحجم أو المدة بدل الاعتماد على `/clean` اليدوي.
+- دعم إرسال ملف MP3 الناتج مباشرة إلى تيليجرام عند صغر حجمه أو تقسيمه عند الحاجة.
+- استخراج المواقع المعتمدة على JavaScript عبر Playwright أو RSS/AMP كخطة بديلة.
+- إضافة اختبارات آلية داخل المستودع بدل الاعتماد على اختبارات خارجية.
+- إضافة صفحة/تقرير إحصاءات لاستهلاك المفاتيح والمهام السابقة.

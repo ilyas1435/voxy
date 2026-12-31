@@ -6,7 +6,9 @@ import json
 import shutil
 import base64
 import hashlib
+import importlib.util
 import subprocess
+import sys
 import zipfile
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -14,6 +16,37 @@ from zoneinfo import ZoneInfo
 import requests
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_article_extractor():
+    path = os.path.join(BASE_DIR, "article_extractor.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("voxy_article_extractor", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"article_extractor.py not found at {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["voxy_article_extractor"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_translator():
+    path = os.path.join(BASE_DIR, "translator.py")
+    if not os.path.isfile(path):
+        return None
+    spec = importlib.util.spec_from_file_location("voxy_translator", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"translator.py not found at {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["voxy_translator"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+article_extractor = _load_article_extractor()
+translator = _load_translator()
+INPUT_OPTIONS = {}
 API_KEYS_FILE = os.path.join(BASE_DIR, "api_keys.json")
 DB_FILE = os.path.join(BASE_DIR, "db.json")
 JOBS_FILE = os.path.join(BASE_DIR, "jobs.json")
@@ -222,6 +255,77 @@ def send_telegram_message(text):
         # Do not print the exception: it may contain the bot token in the URL.
         print("Warning: Telegram notification failed (network error); continuing.")
         return False
+
+
+def split_translate_flag(text):
+    """Strip a standalone translation flag (ترجم/tr/t) from user input."""
+    if translator is not None:
+        return translator.parse_translate_flag(text)
+    import re
+    match = re.search(r"(?<![\w.])(?:ترجم|tr|t)(?![\w.])", str(text or ""), re.IGNORECASE)
+    if not match:
+        return str(text or "").strip(), False
+    cleaned = (str(text)[: match.start()] + " " + str(text)[match.end() :]).strip()
+    return " ".join(cleaned.split()), True
+
+
+def split_input_flags(text):
+    """Return (text, wants_translate, wants_direct_mp3) for local inputs."""
+    cleaned, wants_translate = split_translate_flag(text)
+    tokens = cleaned.split()
+    direct_mp3 = any(token.lower() == "mp3" for token in tokens)
+    if direct_mp3:
+        cleaned = " ".join(token for token in tokens if token.lower() != "mp3")
+    return cleaned, wants_translate, direct_mp3
+
+
+def translated_txt_path(txt_path):
+    base, ext = os.path.splitext(txt_path)
+    return base + "-ar" + ext
+
+
+def translate_txt_for_tts(txt_path, cache_dir=None):
+    """Create/reuse the Arabic translated txt; return path or None on failure."""
+    if translator is None:
+        print("Error: translator.py is required for translation.")
+        return None
+    src = os.path.abspath(txt_path)
+    dest = translated_txt_path(src)
+    if os.path.isfile(dest):
+        try:
+            if os.path.getmtime(dest) >= os.path.getmtime(src):
+                return dest
+        except OSError:
+            pass
+    cache_dir = cache_dir or os.path.join(os.getcwd(), WORK_ROOT_NAME, "_translate_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(
+        cache_dir, hashlib.sha256(src.encode("utf-8")).hexdigest()[:24] + ".json"
+    )
+    print(f"Translating {os.path.basename(txt_path)} to Arabic...")
+    try:
+        translator.translate_file(src, dest, cache_path=cache_path)
+    except Exception as e:
+        print(f"Error: translation failed for {txt_path}: {e}")
+        return None
+    print(f"Translation saved: {os.path.basename(dest)}")
+    return dest
+
+
+def process_txt_input(txt_path, index, total_files, translate=False, package_output=True,
+                      cache_dir=None, direct_mp3=False):
+    """Optionally translate a txt input, then convert it to speech."""
+    work_txt = txt_path
+    if translate:
+        work_txt = translate_txt_for_tts(txt_path, cache_dir=cache_dir)
+        if not work_txt:
+            return "failed"
+    if direct_mp3:
+        return process_txt_file(
+            work_txt, index, total_files, package_output=False,
+            output_dir=os.path.join(os.getcwd(), OUTPUT_ROOT_NAME),
+        )
+    return process_txt_file(work_txt, index, total_files, package_output=package_output)
 
 
 def notify_standalone_completed(base_name, output_zip, audio_count, elapsed_seconds):
@@ -1213,6 +1317,29 @@ def analyze_429_response(response):
     return False, retry_after
 
 
+def save_wav_part_atomic(part_filename, raw_audio):
+    """Write an audio part via a temp file so interruption cannot corrupt it."""
+    tmp_path = part_filename + ".tmp"
+    try:
+        if raw_audio.startswith(b"RIFF"):
+            with open(tmp_path, "wb") as out:
+                out.write(raw_audio)
+        else:
+            with wave.open(tmp_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(24000)
+                wf.writeframes(raw_audio)
+        os.replace(tmp_path, part_filename)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def generate_part(part_filename, chunk_text, c_idx, total_chunks):
     """Generate one audio part via Gemini TTS. Returns True on success."""
     global stop_everything, current_key_index
@@ -1398,15 +1525,7 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
                 if not inline or not inline.get("data"):
                     continue
                 raw_audio = base64.b64decode(inline["data"])
-                if raw_audio.startswith(b"RIFF"):
-                    with open(part_filename, "wb") as out:
-                        out.write(raw_audio)
-                else:
-                    with wave.open(part_filename, "wb") as wf:
-                        wf.setnchannels(1)
-                        wf.setsampwidth(2)
-                        wf.setframerate(24000)
-                        wf.writeframes(raw_audio)
+                save_wav_part_atomic(part_filename, raw_audio)
                 saved = True
                 break
         except Exception as e:
@@ -1430,15 +1549,20 @@ def generate_part(part_filename, chunk_text, c_idx, total_chunks):
         print("   Response contained no audio, retrying...")
 
 
-def process_txt_file(txt_file, index, total_files, package_output=True):
+def process_txt_file(txt_file, index, total_files, package_output=True, output_dir=None):
     file_start = time.time()
     base_path = os.path.splitext(txt_file)[0]
     base_name = os.path.basename(base_path)
     temp_dir = os.path.join(os.path.dirname(txt_file), f"temp_{base_name}")
+    output_base_path = (
+        os.path.join(output_dir, base_name) if output_dir else base_path
+    )
     progress_tag = f"[{index}/{total_files}]"
 
     # 1) Already completed?
-    if is_file_completed(base_path, temp_dir, package_output=package_output):
+    if is_file_completed(
+        output_base_path, temp_dir, package_output=package_output
+    ):
         if package_output:
             for mp3_path in discover_output_mp3s(base_path):
                 try:
@@ -1449,7 +1573,7 @@ def process_txt_file(txt_file, index, total_files, package_output=True):
         return "completed"
 
     # 2) Completed legacy wav or mp3 files from an older version?
-    if not os.path.isdir(temp_dir):
+    if output_dir is None and not os.path.isdir(temp_dir):
         try:
             converted = convert_existing_wav(base_path, temp_dir)
         except Exception as e:
@@ -1520,6 +1644,11 @@ def process_txt_file(txt_file, index, total_files, package_output=True):
     for c_idx, chunk_text in enumerate(chunks, start=1):
         part_filename = os.path.join(temp_dir, f"new_part_{c_idx:03d}.wav")
         part_files.append(part_filename)
+        try:
+            if os.path.exists(part_filename + ".tmp"):
+                os.remove(part_filename + ".tmp")
+        except OSError:
+            pass
 
         if os.path.exists(part_filename):
             if is_valid_wav_file(part_filename):
@@ -1549,9 +1678,11 @@ def process_txt_file(txt_file, index, total_files, package_output=True):
         return "failed"
 
     # 4) Group parts into audio files (max 2 hours each), convert to mp3, delete wav
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
     groups = group_parts_by_duration(part_files)
     total_outputs = len(groups)
-    output_mp3s = output_paths_for_base(base_path, total_outputs)
+    output_mp3s = output_paths_for_base(output_base_path, total_outputs)
     print(
         f"Merging {len(part_files)} part(s) into {total_outputs} audio file(s) "
         f"(max 2 hours each, split at sentence boundaries)..."
@@ -1573,13 +1704,14 @@ def process_txt_file(txt_file, index, total_files, package_output=True):
         print(f"   Created {mp3_path} (bitrate {mp3_bitrate}) directly from parts.")
 
     # Remove any legacy wav left from an older version after success
-    legacy_wav = base_path + ".wav"
-    if os.path.exists(legacy_wav):
-        os.remove(legacy_wav)
+    if output_dir is None:
+        legacy_wav = base_path + ".wav"
+        if os.path.exists(legacy_wav):
+            os.remove(legacy_wav)
 
     if package_output:
         try:
-            output_zip = package_output_mp3s(base_path, output_mp3s)
+            output_zip = package_output_mp3s(output_base_path, output_mp3s)
         except Exception as e:
             print(f"   Failed to package output zip for {txt_file}: {e}")
             return "failed"
@@ -1723,66 +1855,122 @@ def cleanup_work_dir(work_dir):
         pass
 
 
-def ensure_book_zip(work_dir, rel_txt, entry, base_path):
-    """Return True if a completed txt entry has a valid staged per-book zip.
+def _book_folder_for_txt(rel_txt):
+    rel = rel_txt.replace("\\", "/").lstrip("/")
+    return os.path.splitext(rel)[0].rstrip("/")
 
-    Also migrates older in-progress zip jobs whose completed entries still list
-    plain mp3 outputs: those mp3s are packaged into the book zip and removed.
-    """
-    base_name = os.path.splitext(os.path.basename(rel_txt))[0]
-    rel_zip = book_zip_name_for_txt(rel_txt)
-    stage_path = book_zip_staging_path(work_dir, rel_txt)
-    if is_mp3_zip_for_base(stage_path, base_name):
-        entry["outputs"] = [rel_zip]
-        if not entry.get("audio_count"):
-            entry["audio_count"] = count_mp3s_in_zip(stage_path)
-        return True
 
-    mp3_paths = []
-    for rel_out in entry.get("outputs", []) or []:
-        rel_out = str(rel_out).replace("\\", "/")
+def ensure_book_outputs(work_dir, rel_txt, entry, base_path):
+    """Validate completed book mp3 outputs; migrate legacy zip/plain outputs."""
+    folder = _book_folder_for_txt(rel_txt)
+    base_dir = os.path.dirname(base_path)
+    outputs = [str(o).replace("\\", "/") for o in (entry.get("outputs") or [])]
+    legacy_zip = book_zip_name_for_txt(rel_txt)
+
+    # Old in-progress jobs staged a per-book zip; extract its mp3s in place.
+    if outputs == [legacy_zip] or (
+        len(outputs) == 1 and outputs[0].lower().endswith(".zip")
+        and os.path.isfile(book_zip_staging_path(work_dir, rel_txt))
+    ):
+        stage_path = book_zip_staging_path(work_dir, rel_txt)
+        if os.path.isfile(stage_path):
+            try:
+                with zipfile.ZipFile(stage_path, "r") as zf:
+                    members = [
+                        n for n in zf.namelist()
+                        if not n.endswith("/") and n.lower().endswith(".mp3")
+                    ]
+                    if not members:
+                        return False
+                    new_outputs = []
+                    for member in members:
+                        clean = os.path.basename(member.replace("\\", "/"))
+                        if not clean:
+                            continue
+                        dest = os.path.join(base_dir, clean)
+                        with open(dest, "wb") as out:
+                            out.write(zf.read(member))
+                        new_outputs.append(folder + "/" + clean)
+                    if new_outputs:
+                        entry["outputs"] = new_outputs
+                        entry["audio_count"] = len(new_outputs)
+                        return True
+            except (OSError, zipfile.BadZipFile):
+                pass
+            return False
+
+    checked = []
+    for rel_out in outputs:
         if not rel_out.lower().endswith(".mp3"):
             continue
-        abs_out = os.path.join(work_dir, *rel_out.split("/"))
-        if os.path.isfile(abs_out):
-            mp3_paths.append(abs_out)
-    if not mp3_paths:
-        mp3_paths = discover_output_mp3s(base_path)
-    if not mp3_paths:
-        return False
+        clean_rel = rel_out.lstrip("/")
+        parts = clean_rel.split("/")
+        if any(part in ("", ".", "..") for part in parts):
+            continue
+        # New scheme outputs live under the book folder and the source mp3 is
+        # next to the txt file. Legacy outputs are relative to work_dir.
+        source_name = os.path.basename(clean_rel)
+        source_path = os.path.join(base_dir, source_name)
+        if not os.path.isfile(source_path):
+            legacy_source = os.path.join(work_dir, *parts)
+            if os.path.isfile(legacy_source):
+                source_path = legacy_source
+            else:
+                continue
+        arc = clean_rel if clean_rel.startswith(folder + "/") else folder + "/" + source_name
+        checked.append(arc)
+    if checked:
+        entry["outputs"] = checked
+        entry["audio_count"] = len(checked)
+        return True
 
-    package_mp3s_to_zip(stage_path, mp3_paths)
-    entry["outputs"] = [rel_zip]
-    entry["audio_count"] = len(mp3_paths)
+    # Last resort: discover existing mp3s next to the txt (normal or translated).
+    candidates = []
+    for candidate_base in (base_path, translated_txt_path(base_path)):
+        candidates.extend(discover_output_mp3s(candidate_base))
+    if not candidates:
+        return False
+    entry["outputs"] = [folder + "/" + os.path.basename(p) for p in candidates]
+    entry["audio_count"] = len(candidates)
     return True
 
 
 def write_output_zip(work_dir, output_zip, files):
-    """Package per-book zip archives into the master zip, preserving folders."""
-    staging_root = os.path.join(work_dir, BOOK_ZIPS_DIR_NAME)
+    """Package book mp3s directly into per-book folders inside the master zip."""
     output_items = []
     used_names = set()
+    book_folders = set()
     for rel_txt in sorted(files):
         entry = files[rel_txt]
         if entry.get("status") != "completed":
             continue
-        rel_zip = book_zip_name_for_txt(rel_txt)
+        clean_rel_txt = rel_txt.replace("\\", "/").lstrip("/")
+        txt_parts = clean_rel_txt.split("/")
+        if any(part in ("", ".", "..") for part in txt_parts):
+            raise RuntimeError(f"Unsafe txt path: {rel_txt}")
+        folder = _book_folder_for_txt(rel_txt)
+        txt_dir = os.path.dirname(os.path.join(work_dir, *txt_parts))
         outputs = entry.get("outputs", []) or []
-        if outputs != [rel_zip]:
-            raise RuntimeError(f"Unexpected outputs for {rel_txt}: {outputs}")
-        abs_out = os.path.join(staging_root, *rel_zip.split("/"))
-        if not os.path.isfile(abs_out):
-            raise RuntimeError(f"Missing book archive: {rel_zip}")
-        base_name = os.path.splitext(os.path.basename(rel_txt))[0]
-        if not is_mp3_zip_for_base(abs_out, base_name):
-            raise RuntimeError(f"Invalid book archive: {rel_zip}")
-        if rel_zip in used_names:
-            raise RuntimeError(f"Duplicate output path: {rel_zip}")
-        used_names.add(rel_zip)
-        output_items.append((abs_out, rel_zip))
+        if not outputs:
+            raise RuntimeError(f"Missing outputs for {rel_txt}")
+        for rel_out in outputs:
+            rel_out = str(rel_out).replace("\\", "/").lstrip("/")
+            parts = rel_out.split("/")
+            if any(part in ("", ".", "..") for part in parts):
+                raise RuntimeError(f"Unsafe output path: {rel_out}")
+            if not rel_out.lower().endswith(".mp3"):
+                raise RuntimeError(f"Unexpected output for {rel_txt}: {rel_out}")
+            source_path = os.path.join(txt_dir, os.path.basename(rel_out))
+            if not os.path.isfile(source_path):
+                raise RuntimeError(f"Missing output file: {rel_out}")
+            if rel_out in used_names:
+                raise RuntimeError(f"Duplicate output path: {rel_out}")
+            used_names.add(rel_out)
+            output_items.append((source_path, rel_out))
+            book_folders.add(folder)
 
     if not output_items:
-        raise RuntimeError("No book archives to package")
+        raise RuntimeError("No book audio to package")
 
     os.makedirs(os.path.dirname(output_zip), exist_ok=True)
     tmp_zip = output_zip + ".tmp"
@@ -1806,14 +1994,15 @@ def write_output_zip(work_dir, output_zip, files):
             except OSError:
                 pass
         raise
-    return len(output_items)
+    return len(book_folders)
 
 
-def process_zip_file(zip_path, index, total_inputs):
+def process_zip_file(zip_path, index, total_inputs, translate=False):
     """Run one zip job: extract txts, convert all, zip mp3s, delete working files."""
     global JOBS
     job_start = time.time()
     progress_tag = f"[{index}/{total_inputs}]"
+    translate = bool(translate)
     if not JOBS or "jobs" not in JOBS:
         JOBS = load_jobs()
 
@@ -1841,6 +2030,8 @@ def process_zip_file(zip_path, index, total_inputs):
             continue
         if job.get("input_size") != size or job.get("input_mtime") != mtime:
             continue
+        if bool(job.get("translate")) != translate:
+            continue
         if job.get("status") == "completed":
             out_zip = job.get("output_zip") or ""
             if completed_job is None and out_zip and os.path.isfile(out_zip):
@@ -1862,17 +2053,20 @@ def process_zip_file(zip_path, index, total_inputs):
         job = resume_job
         job_id = int(job.get("id"))
         work_dir = job["work_dir"]
+        job["translate"] = translate
         print(f"{progress_tag} Resuming job #{job_id} for {zip_path}")
     else:
         job_id = int(jobs_data.get("next_id", 1))
         jobs_data["next_id"] = job_id + 1
         work_dir = os.path.join(os.getcwd(), WORK_ROOT_NAME, f"job_{job_id}")
         output_zip = os.path.join(
-            os.getcwd(), OUTPUT_ROOT_NAME, f"{stem}.zip"
+            os.getcwd(), OUTPUT_ROOT_NAME,
+            f"{stem}-ar.zip" if translate else f"{stem}.zip",
         )
         job = {
             "id": job_id,
             "type": "zip",
+            "translate": translate,
             "status": "created",
             "input_zip": abs_zip,
             "input_size": size,
@@ -1912,7 +2106,8 @@ def process_zip_file(zip_path, index, total_inputs):
             txt_files = extract_txts_from_zip(abs_zip, work_dir)
             files = {rel: {"status": "pending", "outputs": []} for rel in txt_files}
             output_zip = job.get("output_zip") or os.path.join(
-                os.getcwd(), OUTPUT_ROOT_NAME, f"{stem}.zip"
+                os.getcwd(), OUTPUT_ROOT_NAME,
+                f"{stem}-ar.zip" if translate else f"{stem}.zip",
             )
             job["files"] = files
             job["txt_files"] = txt_files
@@ -1975,9 +2170,9 @@ def process_zip_file(zip_path, index, total_inputs):
         base_path = os.path.splitext(abs_txt)[0]
         if entry.get("status") == "completed":
             try:
-                ready = ensure_book_zip(work_dir, rel, entry, base_path)
+                ready = ensure_book_outputs(work_dir, rel, entry, base_path)
             except Exception as e:
-                print(f"Warning job #{job_id}: could not prepare book zip for {rel}: {e}")
+                print(f"Warning job #{job_id}: could not prepare book outputs for {rel}: {e}")
                 ready = False
             if ready:
                 print(f"Job #{job_id}: already completed {rel}")
@@ -1992,26 +2187,34 @@ def process_zip_file(zip_path, index, total_inputs):
 
         print(f"Job #{job_id}: file {f_idx}/{len(txt_files)} -> {rel}")
         file_start = time.time()
-        result = process_txt_file(abs_txt, f_idx, len(txt_files), package_output=False)
+        work_txt = abs_txt
+        if translate:
+            work_txt = translate_txt_for_tts(
+                abs_txt, cache_dir=os.path.join(work_dir, "_translate_cache")
+            )
+        if not work_txt:
+            result = "failed"
+        else:
+            result = process_txt_file(work_txt, f_idx, len(txt_files), package_output=False)
         file_elapsed = time.time() - file_start
 
         if result == "completed":
-            mp3_paths = discover_output_mp3s(base_path)
-            rel_zip = book_zip_name_for_txt(rel)
-            try:
-                package_mp3s_to_zip(book_zip_staging_path(work_dir, rel), mp3_paths)
-            except Exception as e:
-                print(f"Error job #{job_id}: could not create book zip for {rel}: {e}")
+            work_base = os.path.splitext(work_txt)[0]
+            mp3_paths = discover_output_mp3s(work_base)
+            folder = _book_folder_for_txt(rel)
+            outputs = [folder + "/" + os.path.basename(p) for p in mp3_paths]
+            if not outputs:
+                print(f"Error job #{job_id}: no audio outputs for {rel}")
                 entry["status"] = "failed"
                 entry["outputs"] = []
                 entry["audio_count"] = 0
             else:
                 entry["status"] = "completed"
-                entry["outputs"] = [rel_zip]
+                entry["outputs"] = outputs
                 entry["audio_count"] = len(mp3_paths)
                 notify_zip_file_completed(
                     job_id, os.path.basename(abs_zip), rel, len(mp3_paths),
-                    file_elapsed, book_zip=rel_zip
+                    file_elapsed, book_zip=folder + "/"
                 )
         elif result == "empty":
             entry["status"] = "empty"
@@ -2078,7 +2281,8 @@ def process_zip_file(zip_path, index, total_inputs):
         return "failed"
 
     output_zip = job.get("output_zip") or os.path.join(
-        os.getcwd(), OUTPUT_ROOT_NAME, f"{stem}.zip"
+        os.getcwd(), OUTPUT_ROOT_NAME,
+        f"{stem}-ar.zip" if translate else f"{stem}.zip",
     )
     total_audio = sum(
         int(entry.get("audio_count", 0) or 0)
@@ -2119,12 +2323,130 @@ def process_zip_file(zip_path, index, total_inputs):
     )
     print(
         f"Completed job #{job_id}: {output_zip} "
-        f"({packed} book zip(s), {total_audio} mp3 file(s)); removed working files."
+        f"({packed} book folder(s), {total_audio} mp3 file(s)); removed working files."
     )
     notify_zip_job_completed(
         job_id, os.path.basename(abs_zip), output_zip, total_audio,
         completed_count, skipped_count, failed_count, time.time() - job_start,
         book_count=packed
+    )
+    return "completed"
+
+
+def prepare_url_inputs(request_text, base_dir=None):
+    """Extract article URLs into txt files and return the prepared job info."""
+    if article_extractor is None:
+        print("Error: article_extractor.py is required for URL inputs.")
+        return None
+    base = base_dir or os.getcwd()
+    try:
+        result = article_extractor.prepare_articles(request_text, base)
+    except Exception as e:
+        print(f"Error: could not parse URL input: {e}")
+        return None
+    for error in result.get("errors") or []:
+        print(f"Warning: could not extract article {error.get('url')}: {error.get('error')}")
+    if not result.get("files"):
+        print("Error: no article content could be extracted from the URL(s).")
+        return None
+    print(
+        f"Extracted {len(result['files'])} article(s) from URL(s)"
+        + (" (priority requested)." if result.get("priority") else ".")
+    )
+    return result
+
+
+def _read_batch_manifest(manifest_path):
+    base_dir = os.path.dirname(os.path.abspath(manifest_path))
+    with open(manifest_path, "r", encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest must be a JSON object")
+    raw_files = manifest.get("files")
+    if not isinstance(raw_files, list) or not raw_files:
+        raise ValueError("manifest has no files")
+    files = []
+    for raw_name in raw_files:
+        name = os.path.basename(str(raw_name or ""))
+        if not name or not name.lower().endswith(".txt") or name != str(raw_name):
+            raise ValueError(f"unsafe manifest file name: {raw_name!r}")
+        files.append(name)
+    output_name = os.path.basename(str(manifest.get("output_name") or "").strip())
+    if not output_name:
+        output_name = os.path.splitext(os.path.basename(manifest_path))[0]
+    translate = bool(manifest.get("translate"))
+    return base_dir, files, output_name, translate
+
+
+def process_batch_manifest(manifest_path, index, total_files):
+    """Convert extracted article txts and package all mp3s flat in one zip."""
+    progress_tag = f"[{index}/{total_files}]"
+    try:
+        base_dir, files, output_name, translate = _read_batch_manifest(manifest_path)
+    except Exception as e:
+        print(f"Error {progress_tag}: could not read batch manifest: {e}")
+        return "failed"
+    print(
+        f"{progress_tag} Processing article batch {output_name} "
+        f"({len(files)} article(s))..."
+    )
+    all_mp3s = []
+    failed = 0
+    completed = 0
+    for pos, name in enumerate(files, start=1):
+        txt_path = os.path.join(base_dir, name)
+        if not os.path.isfile(txt_path):
+            print(f"Error {progress_tag}: article txt not found: {name}")
+            failed += 1
+            continue
+        work_txt = txt_path
+        if translate:
+            work_txt = translate_txt_for_tts(
+                txt_path,
+                cache_dir=os.path.join(base_dir, WORK_ROOT_NAME, "_translate_cache"),
+            )
+            if not work_txt:
+                failed += 1
+                continue
+        result = process_txt_file(work_txt, index, total_files, package_output=False)
+        if result == "stopped":
+            return "stopped"
+        if result not in ("completed", "empty"):
+            failed += 1
+            continue
+        if result == "empty":
+            continue
+        base_path = os.path.splitext(work_txt)[0]
+        mp3s = discover_output_mp3s(base_path)
+        if not mp3s:
+            print(f"Error {progress_tag}: no audio outputs for {name}")
+            failed += 1
+            continue
+        completed += 1
+        all_mp3s.extend(mp3s)
+    if failed:
+        print(
+            f"Batch {output_name}: {failed} article(s) failed; "
+            "keeping extracted txts and audio parts for resume."
+        )
+        return "failed"
+    if not all_mp3s:
+        print(f"Batch {output_name}: no audio outputs were created.")
+        return "failed"
+    zip_stem = output_name + ("-ar" if translate else "")
+    output_zip = os.path.join(base_dir, OUTPUT_ROOT_NAME, zip_stem + ".zip")
+    try:
+        package_mp3s_to_zip(output_zip, all_mp3s)
+    except Exception as e:
+        print(f"Error {progress_tag}: failed to package article batch: {e}")
+        return "failed"
+    try:
+        os.remove(manifest_path)
+    except OSError:
+        pass
+    print(
+        f"Completed {zip_stem}: {output_zip} "
+        f"({completed} article(s), {len(all_mp3s)} mp3 file(s) in one flat zip)."
     )
     return "completed"
 
@@ -2138,10 +2460,11 @@ def find_default_input_files():
 
 
 def select_input_files():
-    """Ask for a txt/zip file name, or return all txt/zip files in the folder."""
+    """Ask for a txt/zip file or article URL(s), or return all local inputs."""
     prompt = (
-        "Enter a txt or zip file name (or press Enter for default: "
-        "all txt and zip files in this folder, sorted):\n> "
+        "Enter a txt or zip file name, article URL(s) separated by commas "
+        "(optionally add now or 1), or press Enter for default: "
+        "all txt and zip files in this folder, sorted:\n> "
     )
     try:
         user_input = input(prompt).strip().strip('"\'')
@@ -2152,21 +2475,47 @@ def select_input_files():
     if not user_input:
         return find_default_input_files()
 
-    if os.path.isfile(user_input):
-        return [user_input] if user_input.lower().endswith((".txt", ".zip")) else None
+    if article_extractor is not None and article_extractor.parse_article_request(user_input) is not None:
+        result = prepare_url_inputs(user_input, os.getcwd())
+        if not result or not result.get("job_file"):
+            return None
+        INPUT_OPTIONS[result["job_file"]] = {
+            "translate": bool(result.get("translate")),
+            "direct_mp3": bool(result.get("direct_mp3")),
+        }
+        return [result["job_file"]]
 
-    # Accept name without extension (.txt or .zip), or a path.
-    if not user_input.lower().endswith((".txt", ".zip")):
-        for ext in (".txt", ".zip"):
+    local_input, wants_translate, wants_direct_mp3 = split_input_flags(user_input)
+    if not local_input:
+        return None
+    found = _resolve_local_input(local_input)
+    if found is None:
+        return None
+    INPUT_OPTIONS[found] = {
+        "translate": bool(wants_translate),
+        "direct_mp3": bool(wants_direct_mp3),
+    }
+    return [found]
+
+
+def _resolve_local_input(user_input):
+    """Resolve a local txt/zip/voxybatch file path or name."""
+    accepted_exts = (".txt", ".zip", ".voxybatch")
+    if os.path.isfile(user_input):
+        return user_input if user_input.lower().endswith(accepted_exts) else None
+
+    # Accept name without extension (.txt/.zip/.voxybatch), or a path.
+    if not user_input.lower().endswith(accepted_exts):
+        for ext in accepted_exts:
             candidate = user_input + ext
             if os.path.isfile(candidate):
-                return [candidate]
+                return candidate
 
     # Try matching a file name in the current folder (with or without extension).
     base = os.path.basename(user_input)
     for filename in find_default_input_files():
         if filename == base or os.path.splitext(filename)[0] == base:
-            return [filename]
+            return filename
     return None
 
 
@@ -2288,9 +2637,36 @@ def main():
         current_key_index = len(API_KEYS) - 1
         print("All API keys are currently unavailable; will wait only if there is work to do.")
 
-    input_files = select_input_files()
+    INPUT_OPTIONS.clear()
+    cli_input = " ".join(sys.argv[1:]).strip() if len(sys.argv) > 1 else ""
+    if (
+        cli_input
+        and article_extractor is not None
+        and article_extractor.parse_article_request(cli_input) is not None
+    ):
+        url_result = prepare_url_inputs(cli_input, os.getcwd())
+        input_files = [url_result["job_file"]] if url_result and url_result.get("job_file") else None
+        if url_result and url_result.get("job_file"):
+            INPUT_OPTIONS[url_result["job_file"]] = {
+                "translate": bool(url_result.get("translate")),
+                "direct_mp3": bool(url_result.get("direct_mp3")),
+            }
+    elif cli_input:
+        local_input, wants_translate, wants_direct_mp3 = split_input_flags(cli_input)
+        resolved = _resolve_local_input(local_input) if local_input else None
+        if resolved is None:
+            print("Error: file not found or unsupported type (use .txt, .zip, or an http(s) URL).")
+            print_final_summary(elapsed_seconds=time.time() - run_start)
+            return
+        INPUT_OPTIONS[resolved] = {
+            "translate": bool(wants_translate),
+            "direct_mp3": bool(wants_direct_mp3),
+        }
+        input_files = [resolved]
+    else:
+        input_files = select_input_files()
     if input_files is None:
-        print("Error: file not found or unsupported type (use .txt or .zip).")
+        print("Error: file not found or unsupported type (use .txt, .zip, or an http(s) URL).")
         print_final_summary(elapsed_seconds=time.time() - run_start)
         return
 
@@ -2308,7 +2684,7 @@ def main():
     print("=" * 50)
 
     selected_txt_total = sum(
-        1 for f in input_files if not f.lower().endswith(".zip")
+        1 for f in input_files if not f.lower().endswith((".zip", ".voxybatch"))
     )
     txt_completed = 0
     txt_skipped = 0
@@ -2320,16 +2696,29 @@ def main():
         if stop_everything:
             break
         progress_index += 1
-        process_zip_file(job.get("input_zip"), progress_index, total_files)
+        process_zip_file(
+            job.get("input_zip"), progress_index, total_files,
+            translate=bool(job.get("translate")),
+        )
 
     for input_file in input_files:
         if stop_everything:
             break
         progress_index += 1
+        options = INPUT_OPTIONS.get(input_file)
+        if not isinstance(options, dict):
+            options = {"translate": bool(options), "direct_mp3": False}
+        translate = bool(options.get("translate"))
+        direct_mp3 = bool(options.get("direct_mp3"))
         if input_file.lower().endswith(".zip"):
-            process_zip_file(input_file, progress_index, total_files)
+            process_zip_file(input_file, progress_index, total_files, translate=translate)
+        elif input_file.lower().endswith(".voxybatch"):
+            process_batch_manifest(input_file, progress_index, total_files)
         else:
-            result = process_txt_file(input_file, progress_index, total_files)
+            result = process_txt_input(
+                input_file, progress_index, total_files, translate=translate,
+                direct_mp3=direct_mp3,
+            )
             txt_processed += 1
             if result == "completed":
                 txt_completed += 1
