@@ -141,11 +141,11 @@ python3 script.py "https://example.com/a, https://example.com/b"
 
 ## الوصول وكلمة المرور
 
-- افتح `http://<عنوان-السيرفر>:8090` من المتصفح (الحاسب أو الهاتف).
+- افتح `http://<عنوان-السيرفر>:8090` من المتصفح (الحاسب أو الهاتف)، أو عبر Nginx على المسار الفرعي `https://coffee3.duckdns.org/voxy`.
 - في أول زيارة تظهر شاشة **إنشاء كلمة المرور** من داخل الواجهة نفسها؛ أدخل كلمة مرور من 8 أحرف على الأقل وأكدها.
 - تُحفظ كلمة المرور مشفرة (PBKDF2-SHA256 مع ملح عشوائي) في `web_auth.json` بجانب البوت بصلاحيات `600`، ولا تُحفظ كنص صريح.
 - بعد الإنشاء تظهر شاشة تسجيل الدخول، وتُستخدم جلسة عبر كوكي `HttpOnly` و`SameSite=Lax` مع حماية CSRF وحد لمحاولات الدخول الخاطئة.
-- لا تحتاج إلى Nginx أو ربط الواجهة بأي خدمة خارجية. النشر الحالي عبر PM2 يكفي، ويفتح البوت ملف `web.py` ويشغّل الواجهة على المنفذ `8090`.
+- الواجهة تعمل مباشرة على المنفذ `8090` عبر PM2 دون أي خدمة خارجية، ويمكن أيضًا نشرها خلف Nginx على مسار فرعي مثل `/voxy/`. التطبيق يقرأ ترويسة `X-Forwarded-Prefix` ويضبط الروابط وإعادة التوجيه والتحميل وكوكي الجلسة لتلائم المسار الفرعي.
 - لإعادة تعيين كلمة المرور: احذف `web_auth.json` ثم أعد تشغيل `voxy-bot`، وستظهر شاشة إنشاء كلمة مرور جديدة.
 - لا تشارك `web_auth.json` ولا ترفعه إلى GitHub (مضاف إلى `.gitignore`).
 
@@ -163,6 +163,29 @@ python3 script.py "https://example.com/a, https://example.com/b"
 - **الاستئناف:** عند إعادة تشغيل البوت تُستأنف المهام المحفوظة في `bot_state.json` كما في تيليجرام.
 
 يعمل الخادم على المنفذ `8090` افتراضيًا. إذا احتجت تغييره يمكن تعديل قيمة `port` عند استدعاء `start_web_server` في `bot.py`، أو تشغيل `python3 web.py --port 8091` مؤقتًا من الطرفية.
+
+مثال على إعداد Nginx لمسار فرعي (يُضاف داخل بلوك السيرفر المطلوب فقط، ومن دون تغيير إعدادات بقية المواقع). يدعم التطبيق أيضًا رفع الملفات الكبيرة وتدفقها:
+
+```nginx
+location = /voxy {
+    return 301 /voxy/;
+}
+
+location /voxy/ {
+    proxy_pass http://127.0.0.1:8090/;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header X-Forwarded-Prefix /voxy;
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+    client_max_body_size 4g;
+}
+```
 
 ---
 

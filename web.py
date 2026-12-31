@@ -12,6 +12,7 @@ import html
 import importlib.util
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -31,6 +32,26 @@ MIN_PASSWORD_LENGTH = 8
 LOGIN_MAX_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 300
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024
+PREFIX_RE = re.compile(r"^/(?:[A-Za-z0-9._~-]+)(?:/[A-Za-z0-9._~-]+)*$")
+
+
+def request_prefix(request):
+    """Return a safe reverse-proxy path prefix such as /voxy, or empty."""
+    value = str(request.headers.get("X-Forwarded-Prefix") or "").strip()
+    if not value or value == "/":
+        return ""
+    value = value.rstrip("/")
+    if not value or not PREFIX_RE.fullmatch(value):
+        return ""
+    return value
+
+
+def public_url(request, path="/"):
+    """Build an app URL that also works behind a subpath proxy prefix."""
+    target = str(path or "/")
+    if not target.startswith("/"):
+        target = "/" + target
+    return request_prefix(request) + target
 
 
 class WebNotifier:
@@ -147,16 +168,20 @@ def current_session(request):
     return session
 
 
-def _create_session_cookie(app, response):
+def _cookie_path(request):
+    return request_prefix(request) or "/"
+
+
+def _create_session_cookie(request, response):
     session = _new_session()
-    _get_sessions(app)[session["token"]] = session
+    _get_sessions(request.app)[session["token"]] = session
     response.set_cookie(
         SESSION_COOKIE,
         session["token"],
         max_age=SESSION_MAX_AGE,
         httponly=True,
         samesite="Lax",
-        path="/",
+        path=_cookie_path(request),
     )
     return session, response
 
@@ -165,7 +190,7 @@ def _clear_session_cookie(request, response):
     token = request.cookies.get(SESSION_COOKIE, "")
     if token:
         _get_sessions(request.app).pop(token, None)
-    response.del_cookie(SESSION_COOKIE, path="/")
+    response.del_cookie(SESSION_COOKIE, path=_cookie_path(request))
     return response
 
 
@@ -221,10 +246,10 @@ async def security_middleware(request, handler):
 
 def require_auth(request):
     if load_auth_config(request.app["voxy_base_dir"]) is None:
-        raise web.HTTPFound("/setup")
+        raise web.HTTPFound(public_url(request, "/setup"))
     session = current_session(request)
     if session is None:
-        raise web.HTTPFound("/login")
+        raise web.HTTPFound(public_url(request, "/login"))
     return session
 
 
@@ -443,7 +468,7 @@ def collect_status_data(request):
             in_output = False
         download_url = ""
         if in_output and os.path.isfile(abs_path):
-            download_url = "/download/" + quote(output, safe="/")
+            download_url = public_url(request, "/download/" + quote(output, safe="/"))
         files.append({
             "name": os.path.basename(output),
             "output": output,
@@ -480,6 +505,7 @@ def render_dashboard(request, session):
     archive_uploader = bot_module.archive_uploader
     archive_configured = data["archive"]["configured"]
     csrf = html.escape(str(session.get("csrf") or ""))
+    prefix = html.escape(request_prefix(request))
     notices = _notices_html(_pop_flash(session))
 
     file_rows = []
@@ -521,7 +547,7 @@ def render_dashboard(request, session):
         archive_status_block = (
             '<pre class="status" id="archive-status">'
             f'{html.escape(data["archive"]["text"] or "")}</pre>'
-            '<form method="post" action="/archive/cancel" class="actions">'
+            f'<form method="post" action="{prefix}/archive/cancel" class="actions">'
             f'<input type="hidden" name="csrf" value="{csrf}">'
             '<button class="btn danger small" type="submit">إلغاء الرفع النشط</button>'
             '</form>'
@@ -546,7 +572,7 @@ def render_dashboard(request, session):
       <div class="brand"><span class="logo">v</span><span>voxy</span></div>
       <div class="sub">تحويل النصوص والمقالات إلى صوت · لوحة تحكم الويب</div>
     </div>
-    <form method="post" action="/logout" class="row">
+    <form method="post" action="{prefix}/logout" class="row">
       <input type="hidden" name="csrf" value="{csrf}">
       <button class="btn small" type="submit">تسجيل الخروج</button>
     </form>
@@ -557,7 +583,7 @@ def render_dashboard(request, session):
   <div class="grid">
     <section class="card half">
       <h2>📤 رفع ملف صوتي</h2>
-      <form method="post" action="/upload" enctype="multipart/form-data">
+      <form method="post" action="{prefix}/upload" enctype="multipart/form-data">
         <input type="hidden" name="csrf" value="{csrf}">
         <label class="field">ملف .txt أو .zip
           <input type="file" name="file" accept=".txt,.zip" required>
@@ -569,7 +595,7 @@ def render_dashboard(request, session):
 
     <section class="card half">
       <h2>🔗 إضافة روابط مقالات</h2>
-      <form method="post" action="/urls">
+      <form method="post" action="{prefix}/urls">
         <input type="hidden" name="csrf" value="{csrf}">
         <label class="field">روابط http(s) مفصولة بفاصلة
           <textarea name="urls" placeholder="https://example.com/article" required></textarea>
@@ -586,15 +612,15 @@ def render_dashboard(request, session):
       <h2>📋 حالة قائمة الانتظار</h2>
       <pre class="status" id="queue-status">{html.escape(data["queue"]["text"])}</pre>
       <div class="row actions">
-        <form method="post" action="/clear">
+        <form method="post" action="{prefix}/clear">
           <input type="hidden" name="csrf" value="{csrf}">
           <button class="btn small" type="submit">مسح المنتظرين</button>
         </form>
-        <form method="post" action="/zip">
+        <form method="post" action="{prefix}/zip">
           <input type="hidden" name="csrf" value="{csrf}">
           <button class="btn small" type="submit">🗜️ تجميع MP3 في ZIP</button>
         </form>
-        <form method="post" action="/clean">
+        <form method="post" action="{prefix}/clean">
           <input type="hidden" name="csrf" value="{csrf}">
           <button class="btn danger small" type="submit">🧹 تنظيف الملفات المنتهية</button>
         </form>
@@ -614,7 +640,7 @@ def render_dashboard(request, session):
     <section class="card">
       <h2>☁️ Archive.org {archive_state}</h2>
       {archive_status_block}
-      <form method="post" action="/archive/save">
+      <form method="post" action="{prefix}/archive/save">
         <input type="hidden" name="csrf" value="{csrf}">
         <div class="grid" style="gap:10px">
           <div class="half">
@@ -632,7 +658,7 @@ def render_dashboard(request, session):
           <button class="btn small" type="submit">حفظ المفاتيح</button>
         </div>
       </form>
-      <form method="post" action="/archive/upload">
+      <form method="post" action="{prefix}/archive/upload">
         <input type="hidden" name="csrf" value="{csrf}">
         <p class="sub">اختر ملفات من قائمة الملفات بالأعلى ثم ابدأ الرفع.</p>
         <button class="btn primary small" type="submit">رفع الملفات المختارة</button>
@@ -651,7 +677,7 @@ def render_dashboard(request, session):
   let lastFiles = {len(data["files"])};
   async function refresh() {{
     try {{
-      const res = await fetch("/api/status", {{cache: "no-store"}});
+      const res = await fetch("{prefix}/api/status", {{cache: "no-store"}});
       if (!res.ok) return;
       const data = await res.json();
       if (queueEl) queueEl.textContent = data.queue.text || "";
@@ -690,12 +716,12 @@ async def handle_index(request):
 async def handle_setup_get(request):
     base = _base_dir(request)
     if load_auth_config(base) is not None:
-        raise web.HTTPFound("/login")
+        raise web.HTTPFound(public_url(request, "/login"))
     return web.Response(
         text=render_auth_page(
             "إنشاء كلمة المرور",
             "أنشئ كلمة مرور خاصة بك للدخول إلى واجهة voxy من أي جهاز.",
-            "/setup",
+            public_url(request, "/setup"),
             "حفظ كلمة المرور والدخول",
             confirm=True,
             footer='<p class="sub">تُحفظ كلمة المرور مشفرة داخل الخادم فقط.</p>',
@@ -707,7 +733,7 @@ async def handle_setup_get(request):
 async def handle_setup_post(request):
     base = _base_dir(request)
     if load_auth_config(base) is not None:
-        raise web.HTTPFound("/login")
+        raise web.HTTPFound(public_url(request, "/login"))
     data = await request.post()
     password = str(data.get("password") or "")
     confirm = str(data.get("confirm") or "")
@@ -723,7 +749,7 @@ async def handle_setup_post(request):
             text=render_auth_page(
                 "إنشاء كلمة المرور",
                 "أنشئ كلمة مرور خاصة بك للدخول إلى واجهة voxy من أي جهاز.",
-                "/setup",
+                public_url(request, "/setup"),
                 "حفظ كلمة المرور والدخول",
                 error=error,
                 confirm=True,
@@ -732,8 +758,10 @@ async def handle_setup_post(request):
             status=200,
         )
     save_auth_config(password, base)
-    response = web.Response(status=303, headers={"Location": "/"})
-    session, response = _create_session_cookie(request.app, response)
+    response = web.Response(
+        status=303, headers={"Location": public_url(request, "/")}
+    )
+    session, response = _create_session_cookie(request, response)
     _add_flash(session, "✅ تم إنشاء كلمة المرور وتسجيل الدخول.", "ok")
     return response
 
@@ -741,12 +769,12 @@ async def handle_setup_post(request):
 async def handle_login_get(request):
     base = _base_dir(request)
     if load_auth_config(base) is None:
-        raise web.HTTPFound("/setup")
+        raise web.HTTPFound(public_url(request, "/setup"))
     return web.Response(
         text=render_auth_page(
             "تسجيل الدخول",
             "أدخل كلمة المرور للوصول إلى لوحة تحكم voxy.",
-            "/login",
+            public_url(request, "/login"),
             "دخول",
         ),
         content_type="text/html",
@@ -756,14 +784,14 @@ async def handle_login_get(request):
 async def handle_login_post(request):
     base = _base_dir(request)
     if load_auth_config(base) is None:
-        raise web.HTTPFound("/setup")
+        raise web.HTTPFound(public_url(request, "/setup"))
     remote = request.remote or "unknown"
     if _login_limited(request.app, remote):
         return web.Response(
             text=render_auth_page(
                 "تسجيل الدخول",
                 "أدخل كلمة المرور للوصول إلى لوحة تحكم voxy.",
-                "/login",
+                public_url(request, "/login"),
                 "دخول",
                 error="محاولات كثيرة. حاول مرة أخرى بعد بضع دقائق.",
             ),
@@ -778,7 +806,7 @@ async def handle_login_post(request):
             text=render_auth_page(
                 "تسجيل الدخول",
                 "أدخل كلمة المرور للوصول إلى لوحة تحكم voxy.",
-                "/login",
+                public_url(request, "/login"),
                 "دخول",
                 error="كلمة المرور غير صحيحة.",
             ),
@@ -786,15 +814,19 @@ async def handle_login_post(request):
             status=200,
         )
     _clear_login_failures(request.app, remote)
-    response = web.Response(status=303, headers={"Location": "/"})
-    _create_session_cookie(request.app, response)
+    response = web.Response(
+        status=303, headers={"Location": public_url(request, "/")}
+    )
+    _create_session_cookie(request, response)
     return response
 
 
 async def handle_logout(request):
     session = require_auth(request)
     await require_csrf(request, session)
-    response = web.Response(status=303, headers={"Location": "/login"})
+    response = web.Response(
+        status=303, headers={"Location": public_url(request, "/login")}
+    )
     return _clear_session_cookie(request, response)
 
 
@@ -833,7 +865,7 @@ async def handle_upload(request):
             if not file_name:
                 await part.release()
                 _add_flash(session, "⚠️ الملف غير مدعوم. أرسل .txt أو .zip فقط.", "err")
-                raise web.HTTPSeeOther("/")
+                raise web.HTTPSeeOther(public_url(request, "/"))
             dest_path = os.path.join(base, file_name)
             tmp_path = dest_path + ".web-download.tmp"
             if os.path.exists(tmp_path):
@@ -849,7 +881,7 @@ async def handle_upload(request):
                     handle.write(chunk)
         if not file_name or not tmp_path or not os.path.isfile(tmp_path):
             _add_flash(session, "⚠️ لم يتم اختيار ملف.", "err")
-            raise web.HTTPSeeOther("/")
+            raise web.HTTPSeeOther(public_url(request, "/"))
         os.replace(tmp_path, dest_path)
         worker_active, position, item = bot_module.enqueue_job(
             WebNotifier(), "web", file_name, total, translate=translate,
@@ -863,7 +895,7 @@ async def handle_upload(request):
             _add_flash(session, f"🕒 تم إضافة {file_name} إلى الطابور (رقم {position}).", "ok")
         else:
             _add_flash(session, f"⏳ بدأ تجهيز {file_name}.", "ok")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
     except web.HTTPSeeOther:
         raise
     except web.HTTPForbidden:
@@ -876,7 +908,7 @@ async def handle_upload(request):
                 pass
         print(f"Web upload failed: {type(exc).__name__}")
         _add_flash(session, "❌ تعذر حفظ الملف المرفوع.", "err")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
 
 
 async def handle_urls(request):
@@ -889,7 +921,7 @@ async def handle_urls(request):
     priority = str(data.get("priority") or "").lower() in ("1", "true", "on")
     if not text:
         _add_flash(session, "⚠️ أدخل رابط مقال واحداً على الأقل.", "err")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
     request_text = text
     if translate and "ترجم" not in request_text and " tr " not in f" {request_text} ":
         request_text += " ترجم"
@@ -898,7 +930,7 @@ async def handle_urls(request):
     parsed = bot_module.article_extractor.parse_article_request(request_text)
     if parsed is None:
         _add_flash(session, "⚠️ الرابط غير صالح أو غير مدعوم.", "err")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
     async with bot_module.get_url_ingest_lock():
         try:
             result = await __import__("asyncio").to_thread(
@@ -907,7 +939,7 @@ async def handle_urls(request):
         except Exception as exc:
             print(f"Web article preparation failed: {type(exc).__name__}")
             _add_flash(session, "❌ تعذر تجهيز الروابط.", "err")
-            raise web.HTTPSeeOther("/")
+            raise web.HTTPSeeOther(public_url(request, "/"))
     if not result.get("files") or not result.get("job_file"):
         lines = ["❌ تعذر استخراج محتوى المقال:"]
         for error in result.get("errors") or []:
@@ -915,7 +947,7 @@ async def handle_urls(request):
         if len(lines) == 1:
             lines.append("• لم يتم العثور على مقال واضح.")
         _add_flash(session, "\n".join(lines), "err")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
     report = bot_module.format_article_extraction_report(result)
     _add_flash(session, report, "ok")
     job_file = result["job_file"]
@@ -941,7 +973,7 @@ async def handle_urls(request):
         item["ready"].set()
     if worker_active:
         _add_flash(session, f"🕒 تمت إضافة {job_file} إلى الطابور (رقم {position}).", "ok")
-    raise web.HTTPSeeOther("/")
+    raise web.HTTPSeeOther(public_url(request, "/"))
 
 
 async def handle_zip(request):
@@ -953,7 +985,7 @@ async def handle_zip(request):
     except Exception as exc:
         print(f"Web zip creation failed: {type(exc).__name__}")
         _add_flash(session, "❌ تعذر إنشاء ملف ZIP.", "err")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
     if not info.get("created"):
         _add_flash(session, "📂 لا توجد ملفات MP3 منفردة لتجميعها حالياً.")
     else:
@@ -967,7 +999,7 @@ async def handle_zip(request):
         if removed == info.get("count"):
             text += "\n🗑️ تم حذف ملفات MP3 المنفردة."
         _add_flash(session, text, "ok")
-    raise web.HTTPSeeOther("/")
+    raise web.HTTPSeeOther(public_url(request, "/"))
 
 
 async def handle_clean(request):
@@ -988,7 +1020,7 @@ async def handle_clean(request):
     if failed:
         lines.append(f"⚠️ فشل حذف {failed} ملف.")
     _add_flash(session, "\n".join(lines), "ok")
-    raise web.HTTPSeeOther("/")
+    raise web.HTTPSeeOther(public_url(request, "/"))
 
 
 async def handle_clear(request):
@@ -1006,7 +1038,7 @@ async def handle_clear(request):
     if current_file:
         text += f"\n⏳ العملية الحالية مستمرة: {current_file}"
     _add_flash(session, text, "ok")
-    raise web.HTTPSeeOther("/")
+    raise web.HTTPSeeOther(public_url(request, "/"))
 
 
 async def handle_archive_save(request):
@@ -1017,19 +1049,19 @@ async def handle_archive_save(request):
     secret = str(data.get("secret_key") or "").strip()
     if not access and not secret:
         _add_flash(session, "⚠️ أدخل access_key وsecret_key.", "err")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
     if not access or not secret:
         _add_flash(session, "⚠️ أدخل access_key وsecret_key معاً.", "err")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
     try:
         bot_module.archive_uploader.save_credentials(
             access, secret, base_dir=_base_dir(request)
         )
     except ValueError:
         _add_flash(session, "⚠️ المفاتيح غير صالحة.", "err")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
     _add_flash(session, "✅ تم حفظ مفاتيح Archive.org.", "ok")
-    raise web.HTTPSeeOther("/")
+    raise web.HTTPSeeOther(public_url(request, "/"))
 
 
 def _resolve_output_path(base, rel):
@@ -1063,19 +1095,19 @@ async def handle_archive_upload(request):
         path = _resolve_output_path(base, rel)
         if path is None:
             _add_flash(session, f"❌ الملف لم يعد موجوداً: {os.path.basename(str(rel))}", "err")
-            raise web.HTTPSeeOther("/")
+            raise web.HTTPSeeOther(public_url(request, "/"))
         paths.append(path)
     if not paths:
         _add_flash(session, "⚠️ اختر ملفاً واحداً على الأقل للرفع.", "err")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
     manager = bot_module.get_archive_manager()
     try:
         batch_id = manager.start_batch(paths, base_dir=base)
     except Exception as exc:
         _add_flash(session, f"❌ تعذر بدء الرفع: {type(exc).__name__}", "err")
-        raise web.HTTPSeeOther("/")
+        raise web.HTTPSeeOther(public_url(request, "/"))
     _add_flash(session, f"☁️ بدأ رفع {len(paths)} ملف إلى Archive.org · {batch_id}", "ok")
-    raise web.HTTPSeeOther("/")
+    raise web.HTTPSeeOther(public_url(request, "/"))
 
 
 async def handle_archive_cancel(request):
@@ -1088,7 +1120,7 @@ async def handle_archive_cancel(request):
         _add_flash(session, "🛑 تم إلغاء الرفع.", "ok")
     else:
         _add_flash(session, "لا يوجد رفع نشط لإلغائه.")
-    raise web.HTTPSeeOther("/")
+    raise web.HTTPSeeOther(public_url(request, "/"))
 
 
 async def handle_status_api(request):
