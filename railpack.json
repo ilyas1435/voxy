@@ -7,7 +7,7 @@
       ],
       "commands": [
         {
-          "cmd": "apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates && apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* && ldconfig",
+          "cmd": "sh -c 'apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates && apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* && ldconfig'",
           "customName": "Install minimal ffmpeg and ca-certificates"
         }
       ]
