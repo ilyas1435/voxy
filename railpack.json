@@ -1,7 +1,35 @@
 {
   "$schema": "https://schema.railpack.com",
+  "steps": {
+    "runtime-deps": {
+      "inputs": [
+        { "image": "ghcr.io/railwayapp/railpack-runtime:mise-2026.12.3" }
+      ],
+      "commands": [
+        {
+          "cmd": "apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certificates && apt-get clean && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /usr/share/doc/* /usr/share/man/* /usr/share/info/* && ldconfig",
+          "customName": "Install minimal ffmpeg and ca-certificates"
+        }
+      ]
+    }
+  },
   "deploy": {
-    "aptPackages": ["...", "ffmpeg", "ca-certificates"],
+    "inputs": [
+      "...",
+      {
+        "step": "runtime-deps",
+        "include": [
+          "/usr/bin/ffmpeg",
+          "/usr/lib/x86_64-linux-gnu",
+          "/usr/lib/ssl",
+          "/etc/ld.so.cache",
+          "/etc/ssl",
+          "/usr/share/ca-certificates",
+          "/etc/ca-certificates.conf",
+          "/etc/alternatives"
+        ]
+      }
+    ],
     "startCommand": "sh -c 'if [ -f telegram.json ] && [ -s telegram.json ]; then exec python3 bot.py; else exec python3 web.py; fi'"
   }
 }

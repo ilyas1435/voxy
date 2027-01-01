@@ -1,12 +1,18 @@
 .git
+.github
 .gitignore
+.dockerignore
+Dockerfile
 .venv
+**/.venv
 .env
 .env.*
-__pycache__
-*.pyc
-*.pyo
-.pytest_cache
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
 
 # Secrets and runtime configuration
 api_keys.json
@@ -28,3 +34,12 @@ output.log
 *.zip
 *.tmp
 *.voxybatch
+
+# Docs, examples, tests, and local-only tooling
+*.md
+README.md
+docs
+tests
+test
+*.example.json
+install.sh

@@ -232,7 +232,7 @@ docker run -d --name voxy -p 8090:8090 \
 ```
 
 - الحاوية تشغّل `bot.py` تلقائيًا إذا وُجد `telegram.json` فيه توكن، وإلا تشغّل `web.py` للواجهة فقط. يمكن تجاوز ذلك بأمر صريح مثل `docker run ... voxy python3 web.py` أو `docker run ... voxy python3 bot.py`.
-- عند النشر عبر Railway/Railpack يوجد `railpack.json` يثبّت `ffmpeg` وقت التشغيل (`deploy.aptPackages`) ويضبط أمر البدء ليختار `bot.py` إذا وُجد `telegram.json` غير فارغ وإلا `web.py`، حتى تنطلق الواجهة مباشرة على منصة السحابة. لا حاجة لأي إعداد إضافي في المنصة؛ يُقرأ `PORT` و`HOST` تلقائيًا.
+- عند النشر عبر Railway/Railpack يوجد `railpack.json` يثبّت `ffmpeg` و`ca-certificates` في خطوة `runtime-deps` مبنية على صورة التشغيل مع `--no-install-recommends` وتنظيف قوائم وحزم apt لتقليل حجم الصورة، ثم يمرّر `deploy.inputs` مسارات التشغيل المطلوبة فقط (ملفات ffmpeg والمكتبات المشتركة والشهادات) مع الحفاظ على طبقات التطبيق و`.venv`. يضبط الملف أيضًا أمر البدء ليختار `bot.py` إذا وُجد `telegram.json` غير فارغ وإلا `web.py`، حتى تنطلق الواجهة مباشرة على منصة السحابة. لا حاجة لأي إعداد إضافي في المنصة؛ يُقرأ `PORT` و`HOST` تلقائيًا.
 - متغيرات البيئة: `PORT` (افتراضي `8090`)، `HOST` (افتراضي `0.0.0.0`)، و`FFMPEG_BIN` (اختياري لتحديد مسار ffmpeg). ملفات الإعداد والأسرار تُربط كـ volumes: `api_keys.json` (مطلوب)، `telegram.json` (اختياري)، و`archive_config.json`/`db.json`/`bot_state.json`/`web_auth.json` حسب الحاجة مع `voxy_output` و`voxy_work` للاستمرار.
 - للتحقق المحلي: `docker build -t voxy .` ثم افتح `http://localhost:8090`.
 
