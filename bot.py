@@ -2215,7 +2215,7 @@ def main():
             return
         try:
             _web_runner = await web_module.start_web_server(
-                sys.modules[__name__], host="0.0.0.0", port=8090
+                sys.modules[__name__]
             )
         except Exception as e:
             print(f"Warning: could not start web UI: {type(e).__name__}")

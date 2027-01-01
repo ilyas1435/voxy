@@ -16,3 +16,6 @@ voxy_output/
 temp_*/
 __pycache__/
 *.pyc
+.venv/
+.env
+.env.*

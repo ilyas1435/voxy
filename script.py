@@ -1131,10 +1131,28 @@ def package_output_mp3s(base_path, mp3_paths):
     return package_mp3s_to_zip(standalone_output_zip_path(base_path), mp3_paths)
 
 
+def get_ffmpeg_binary():
+    """Return the ffmpeg executable from FFMPEG_BIN or PATH."""
+    configured = os.environ.get("FFMPEG_BIN", "").strip()
+    if configured:
+        return configured
+    return shutil.which("ffmpeg") or "ffmpeg"
+
+
+def ffmpeg_available():
+    """Check whether the configured ffmpeg executable can be launched."""
+    configured = os.environ.get("FFMPEG_BIN", "").strip()
+    if configured:
+        if os.path.sep in configured or (os.path.altsep and os.path.altsep in configured):
+            return os.path.isfile(configured) and os.access(configured, os.X_OK)
+        return shutil.which(configured) is not None
+    return shutil.which("ffmpeg") is not None
+
+
 def convert_wav_to_mp3(wav_path, mp3_path, bitrate=None):
     bitrate_arg = get_mp3_bitrate() if bitrate is None else normalize_mp3_bitrate(bitrate)
     cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        get_ffmpeg_binary(), "-y", "-hide_banner", "-loglevel", "error",
         "-i", wav_path,
         "-codec:a", "libmp3lame", "-b:a", bitrate_arg,
         mp3_path,
@@ -1170,7 +1188,7 @@ def stream_merge_wavs_to_mp3(part_files, mp3_path, bitrate=None):
         raise ValueError(f"Unsupported wav sample width: {sampwidth}")
     bitrate_arg = get_mp3_bitrate() if bitrate is None else normalize_mp3_bitrate(bitrate)
     cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        get_ffmpeg_binary(), "-y", "-hide_banner", "-loglevel", "error",
         "-f", pcm_codecs[sampwidth], "-ar", str(rate), "-ac", str(channels),
         "-i", "pipe:0",
         "-codec:a", "libmp3lame", "-b:a", bitrate_arg,
@@ -2615,7 +2633,7 @@ def main():
     current_key_index = 0
     stop_everything = False
 
-    if shutil.which("ffmpeg") is None:
+    if not ffmpeg_available():
         print("Error: ffmpeg is not installed. It is required to convert wav to mp3.")
         return
 

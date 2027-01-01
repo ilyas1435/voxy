@@ -24,6 +24,30 @@ from aiohttp import web
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8090
+
+
+def get_server_host(default=None):
+    """Resolve the listening host from HOST with the local default fallback."""
+    fallback = DEFAULT_HOST if default is None else default
+    value = str(os.environ.get("HOST") or "").strip()
+    return value or fallback
+
+
+def get_server_port(default=None):
+    """Resolve the listening port from PORT with a safe local fallback."""
+    fallback = DEFAULT_PORT if default is None else default
+    raw = str(os.environ.get("PORT") or "").strip()
+    if not raw:
+        return fallback
+    try:
+        port = int(raw)
+    except (TypeError, ValueError):
+        return fallback
+    if 1 <= port <= 65535:
+        return port
+    return fallback
+
+
 AUTH_FILE_NAME = "web_auth.json"
 SESSION_COOKIE = "voxy_session"
 SESSION_MAX_AGE = 7 * 24 * 3600
@@ -2270,8 +2294,10 @@ def create_app(bot_module, base_dir=None):
     return app
 
 
-async def start_web_server(bot_module, host=DEFAULT_HOST, port=DEFAULT_PORT, base_dir=None):
+async def start_web_server(bot_module, host=None, port=None, base_dir=None):
     """Start the web UI inside the caller's running asyncio loop."""
+    host = get_server_host() if host is None else host
+    port = get_server_port() if port is None else port
     app = create_app(bot_module, base_dir=base_dir)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
@@ -2292,8 +2318,8 @@ def _load_bot_module(base_dir):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Run the voxy web interface")
-    parser.add_argument("--host", default=DEFAULT_HOST)
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--host", default=get_server_host())
+    parser.add_argument("--port", type=int, default=get_server_port())
     parser.add_argument("--base-dir", default=os.path.dirname(os.path.abspath(__file__)))
     args = parser.parse_args(argv)
     bot_module = _load_bot_module(args.base_dir)

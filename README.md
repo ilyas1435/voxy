@@ -5,13 +5,20 @@
 ## المتطلبات والتثبيت
 
 1. Python 3.10 أو أحدث.
-2. الحزم المطلوبة:
+2. الحزم المطلوبة (موجودة أيضًا في `requirements.txt`):
 
 ```bash
-pip install requests aiohttp trafilatura python-telegram-bot
+pip install -r requirements.txt
 ```
 
-3. تثبيت `ffmpeg` و`ffprobe` مع دعم `libmp3lame` (متاحان افتراضيًا في معظم التوزيعات عبر مدير الحزم).
+أو استخدم سكربت التثبيت المحلي الاختياري `install.sh` الذي ينشئ بيئة `.venv` ويثبت المتطلبات وينسخ ملفات الإعداد النموذجية إن لم تكن موجودة دون المساس بالملفات الحالية:
+
+```bash
+./install.sh          # تثبيت محلي اختياري
+./install.sh --check  # التحقق من Python وffmpeg والمتطلبات فقط
+```
+
+3. تثبيت `ffmpeg` و`ffprobe` مع دعم `libmp3lame` (متاحان افتراضيًا في معظم التوزيعات عبر مدير الحزم). يمكن تحديد مسار مخصص عبر متغير البيئة `FFMPEG_BIN`.
 4. نسخ ملف المفاتيح:
 
 ```bash
@@ -184,7 +191,7 @@ python3 script.py "https://example.com/a, https://example.com/b"
 }
 ```
 
-يعمل الخادم على المنفذ `8090` افتراضيًا. إذا احتجت تغييره يمكن تعديل قيمة `port` عند استدعاء `start_web_server` في `bot.py`، أو تشغيل `python3 web.py --port 8091` مؤقتًا من الطرفية.
+يعمل الخادم على المنفذ `8090` افتراضيًا وعلى العنوان `0.0.0.0`. يمكن تغيير المنفذ والعنوان عبر متغيري البيئة `PORT` و`HOST` (مثلاً `PORT=10000 HOST=0.0.0.0 python3 bot.py` أو `python3 web.py`) مع بقاء القيم الافتراضية عند عدم ضبطهما، كما يمكن تمرير `--port` و`--host` عند تشغيل `web.py` مباشرة (الأعلام لها الأولوية على البيئة). مسار `ffmpeg` يُحدد ديناميكيًا من `PATH` أو من `FFMPEG_BIN` إن ضُبط.
 
 مثال على إعداد Nginx لمسار فرعي (يُضاف داخل بلوك السيرفر المطلوب فقط، ومن دون تغيير إعدادات بقية المواقع). يدعم التطبيق أيضًا رفع الملفات الكبيرة وتدفقها:
 
@@ -208,6 +215,25 @@ location /voxy/ {
     client_max_body_size 4g;
 }
 ```
+
+## النشر عبر Docker والسحابة
+
+التثبيت المحلي وPM2 وNginx كلها تعمل كما هي؛ Docker خيار إضافي مستقل تمامًا ولا يستبدل أي طريقة تشغيل حالية. يوجد `Dockerfile` نحيف (Python 3.12 slim + `ffmpeg` + `ca-certificates`) و`.dockerignore` يمنع نسخ الأسرار والملفات المؤقتة إلى الصورة.
+
+```bash
+docker build -t voxy .
+docker run -d --name voxy -p 8090:8090 \
+  -e PORT=8090 -e HOST=0.0.0.0 \
+  -v "$PWD/api_keys.json:/app/api_keys.json:ro" \
+  -v "$PWD/telegram.json:/app/telegram.json:ro" \
+  -v "$PWD/voxy_output:/app/voxy_output" \
+  -v "$PWD/voxy_work:/app/voxy_work" \
+  voxy
+```
+
+- الحاوية تشغّل `bot.py` تلقائيًا إذا وُجد `telegram.json` فيه توكن، وإلا تشغّل `web.py` للواجهة فقط. يمكن تجاوز ذلك بأمر صريح مثل `docker run ... voxy python3 web.py` أو `docker run ... voxy python3 bot.py`.
+- متغيرات البيئة: `PORT` (افتراضي `8090`)، `HOST` (افتراضي `0.0.0.0`)، و`FFMPEG_BIN` (اختياري لتحديد مسار ffmpeg). ملفات الإعداد والأسرار تُربط كـ volumes: `api_keys.json` (مطلوب)، `telegram.json` (اختياري)، و`archive_config.json`/`db.json`/`bot_state.json`/`web_auth.json` حسب الحاجة مع `voxy_output` و`voxy_work` للاستمرار.
+- للتحقق المحلي: `docker build -t voxy .` ثم افتح `http://localhost:8090`.
 
 ---
 

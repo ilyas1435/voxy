@@ -1,0 +1,30 @@
+.git
+.gitignore
+.venv
+.env
+.env.*
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+
+# Secrets and runtime configuration
+api_keys.json
+telegram.json
+archive_config.json
+db.json
+jobs.json
+bot_state.json
+web_auth.json
+
+# Generated files and working directories
+voxy_output
+voxy_work
+temp_*
+output.log
+*.log
+*.mp3
+*.wav
+*.zip
+*.tmp
+*.voxybatch

@@ -1,0 +1,4 @@
+requests>=2.32.0
+aiohttp>=3.9.0
+trafilatura>=1.12.0
+python-telegram-bot>=21.0
