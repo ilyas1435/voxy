@@ -1,0 +1,7 @@
+{
+  "$schema": "https://schema.railpack.com",
+  "deploy": {
+    "aptPackages": ["...", "ffmpeg", "ca-certificates"],
+    "startCommand": "sh -c 'if [ -f telegram.json ] && [ -s telegram.json ]; then exec python3 bot.py; else exec python3 web.py; fi'"
+  }
+}
